@@ -262,3 +262,9 @@ void Conveyor::dump_queue()
             break;
     }
 }
+
+unsigned int Conveyor::get_running_line()
+{
+    if (queue.isr_tail_i == queue.head_i) return 0;
+    return queue.item_ref(queue.isr_tail_i)->line;
+}

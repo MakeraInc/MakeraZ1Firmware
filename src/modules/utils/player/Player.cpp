@@ -112,7 +112,235 @@ void Player::on_module_loaded()
     std::replace( this->before_resume_gcode.begin(), this->before_resume_gcode.end(), '_', ' '); // replace _ with space
     this->leave_heaters_on = THEKERNEL->config->value(leave_heaters_on_suspend_checksum)->by_default(false)->as_bool();
 
+    // goto (play from line) restores tool, spindle, coordinate system and position first
+    this->resume_restore_state = THEKERNEL->config->value(CHECKSUM("resume_restore_state"))->by_default(false)->as_bool();
+    this->scan_until = 0;
+
+    // power loss resume: keep the running job and line in the EEPROM
+    this->plr_enabled = THEKERNEL->config->value(CHECKSUM("power_loss_resume"))->by_default(false)->as_bool();
+    this->plr_save_s = THEKERNEL->config->value(CHECKSUM("power_loss_save_s"))->by_default(5)->as_number();
+    if (this->plr_save_s < 1) this->plr_save_s = 1;
+    this->plr_active = false;
+    this->plr_boot_checked = false;
+    this->plr_tick = 0;
+    this->plr_saved_line = 0;
+    this->plr_pending_line = 0;
+    this->plr_name_crc = 0;
+
     this->laser_clustering = THEKERNEL->config->value(laser_module_clustering_checksum)->by_default(false)->as_bool();
+}
+
+// start reading the job without executing it until line n, then restore the state there
+void Player::begin_state_scan(unsigned long n)
+{
+    this->scan_until = n;
+    this->rs.metric = true;
+    this->rs.absolute = true;
+    this->rs.wcs = 54;
+    this->rs.motion = 0;
+    this->rs.tool = -1;
+    this->rs.pending_tool = -1;
+    this->rs.spindle = 5;
+    this->rs.s = 0;
+    this->rs.f = 0;
+    this->rs.x = this->rs.y = this->rs.z = 0;
+    this->rs.has_x = this->rs.has_y = this->rs.has_z = false;
+}
+
+/*
+ * Power loss resume: the running job's file name and the line of the move
+ * being executed are kept in the EEPROM (it keeps its contents without power).
+ * Page PLR_LINE_PAGE: magic, line, file name CRC, record CRC.
+ * Pages PLR_NAME_PAGE..+3: the file name (up to 127 characters).
+ * The line page is rewritten every power_loss_save_s seconds while a job runs.
+ */
+#define PLR_LINE_PAGE   40
+#define PLR_NAME_PAGE   41
+#define PLR_NAME_PAGES  4
+#define PLR_MAGIC       0x524C
+
+void Player::plr_write_line(unsigned long line)
+{
+    uint8_t d[10];
+    d[0] = PLR_MAGIC >> 8; d[1] = PLR_MAGIC & 0xFF;
+    d[2] = line >> 24; d[3] = line >> 16; d[4] = line >> 8; d[5] = line;
+    d[6] = this->plr_name_crc >> 8; d[7] = this->plr_name_crc & 0xFF;
+    unsigned short crc = crc16_ccitt(d, 8);
+    d[8] = crc >> 8; d[9] = crc & 0xFF;
+    if (THEKERNEL->eeprom_write_page(PLR_LINE_PAGE, d, sizeof(d))) this->plr_saved_line = line;
+}
+
+void Player::plr_start(const string &name)
+{
+    uint8_t buf[PLR_NAME_PAGES * 32];
+    memset(buf, 0, sizeof(buf));
+    size_t n = name.size() < sizeof(buf) - 1 ? name.size() : sizeof(buf) - 1;
+    memcpy(buf, name.data(), n);
+    this->plr_name_crc = crc16_ccitt(buf, n);
+    for (int i = 0; i < PLR_NAME_PAGES; i++) {
+        THEKERNEL->eeprom_write_page(PLR_NAME_PAGE + i, buf + i * 32, 32);
+        wait(0.01);	// EEPROM write cycle
+    }
+    // when resuming, keep the resume line until a later line is executed
+    this->plr_write_line(this->scan_until > 1 ? this->scan_until : 1);
+    this->plr_active = true;
+}
+
+void Player::plr_clear()
+{
+    uint8_t d[2] = {0, 0};
+    THEKERNEL->eeprom_write_page(PLR_LINE_PAGE, d, sizeof(d));
+    this->plr_active = false;
+    this->plr_saved_line = 0;
+}
+
+// read a saved record; false if there is none
+bool Player::plr_read(string &name, unsigned long &line)
+{
+    uint8_t d[10];
+    THEKERNEL->eeprom_read(PLR_LINE_PAGE, d, sizeof(d));
+    if (((d[0] << 8) | d[1]) != PLR_MAGIC) return false;
+    if (crc16_ccitt(d, 8) != (unsigned int)((d[8] << 8) | d[9])) return false;
+    line = ((unsigned long)d[2] << 24) | ((unsigned long)d[3] << 16) | ((unsigned long)d[4] << 8) | d[5];
+    uint8_t buf[PLR_NAME_PAGES * 32];
+    THEKERNEL->eeprom_read(PLR_NAME_PAGE, buf, sizeof(buf));
+    buf[sizeof(buf) - 1] = 0;
+    size_t n = strlen((char *)buf);
+    if (n == 0 || crc16_ccitt(buf, n) != (unsigned int)((d[6] << 8) | d[7])) return false;
+    name.assign((char *)buf, n);
+    return line > 0;
+}
+
+void Player::resume_job_command(string parameters, StreamOutput *stream)
+{
+    string opt = shift_parameter(parameters);
+    string name;
+    unsigned long line = 0;
+    bool have = this->plr_read(name, line);
+
+    if (opt == "clear") {
+        if (this->playing_file) { stream->printf("Can not clear while a job is running\r\n"); return; }
+        if (have) this->plr_clear();
+        stream->printf("Interrupted job cleared\r\n");
+        return;
+    }
+    if (!have) {
+        stream->printf("No interrupted job\r\n");
+        return;
+    }
+    if (opt == "info" || this->playing_file) {
+        stream->printf("Interrupted job: %s at line %lu\r\n", name.c_str(), line);
+        if (this->playing_file) stream->printf("A job is running, abort it first\r\n");
+        return;
+    }
+    if (!THEROBOT->is_homed_all_axes()) {
+        stream->printf("Home the machine first, then run resume_job\r\n");
+        return;
+    }
+    stream->printf("Resuming %s from line %lu\r\n", name.c_str(), line);
+    this->plr_pending_line = line;
+    this->play_command(name, stream);
+}
+
+// collect modal state from one job line without executing it
+void Player::scan_resume_line(const string &line)
+{
+    bool m6 = false;
+    bool has_t = false;
+    int t = -1;
+    size_t i = 0;
+    while (i < line.size()) {
+        char c = line[i];
+        if (c == ';') break;
+        if (c == '(') {
+            size_t e = line.find(')', i);
+            if (e == string::npos) break;
+            i = e + 1;
+            continue;
+        }
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if (c < 'A' || c > 'Z') { i++; continue; }
+        char *end = nullptr;
+        float v = strtof(line.c_str() + i + 1, &end);
+        if (end == line.c_str() + i + 1) { i++; continue; }
+        i = end - line.c_str();
+        switch (c) {
+            case 'G': {
+                int g = (int)(v + 0.001F);
+                int sub = (int)roundf((v - g) * 10);
+                if (g == 0 || g == 1) this->rs.motion = g;
+                else if (g == 2 || g == 3) this->rs.motion = 1;
+                else if (g == 20) this->rs.metric = false;
+                else if (g == 21) this->rs.metric = true;
+                else if (g == 90 && sub == 0) this->rs.absolute = true;
+                else if (g == 91 && sub == 0) this->rs.absolute = false;
+                else if (g >= 54 && g <= 59 && sub == 0) this->rs.wcs = g;
+                else if (g == 53) return; // machine coordinate move: does not change the work position we resume to
+                break;
+            }
+            case 'M': {
+                int m = (int)(v + 0.001F);
+                if (m == 3 || m == 4 || m == 5) this->rs.spindle = m;
+                else if (m == 6) m6 = true;
+                break;
+            }
+            case 'T': has_t = true; t = (int)v; break;
+            case 'S': this->rs.s = v; break;
+            case 'F': this->rs.f = v; break;
+            case 'X': this->rs.x = this->rs.absolute ? v : this->rs.x + v; this->rs.has_x = true; break;
+            case 'Y': this->rs.y = this->rs.absolute ? v : this->rs.y + v; this->rs.has_y = true; break;
+            case 'Z': this->rs.z = this->rs.absolute ? v : this->rs.z + v; this->rs.has_z = true; break;
+            default: break;
+        }
+    }
+    if (has_t) this->rs.pending_tool = t;
+    if (m6 && this->rs.pending_tool >= 0) this->rs.tool = this->rs.pending_tool;
+}
+
+// queue the moves that bring the machine to the state of the target line
+void Player::queue_resume_restore()
+{
+    char buff[64];
+    THEKERNEL->streams->printf("Restoring state: T%d, %s S%1.0f, G%d, X%1.3f Y%1.3f Z%1.3f\r\n",
+        this->rs.tool, this->rs.spindle == 5 ? "spindle off" : "spindle on", this->rs.s, this->rs.wcs, this->rs.x, this->rs.y, this->rs.z);
+
+    // tool change (and measuring) first, if the job uses a different tool than the one in the spindle
+    struct tool_status ts;
+    bool ok = PublicData::get_value(atc_handler_checksum, get_tool_status_checksum, &ts);
+    if (this->rs.tool >= 0 && (!ok || ts.active_tool != this->rs.tool)) {
+        snprintf(buff, sizeof(buff), "T%d M6", this->rs.tool);
+        this->buffered_queue.push(buff);
+    }
+    this->buffered_queue.push(this->rs.metric ? "G21" : "G20");
+    snprintf(buff, sizeof(buff), "G%d G90", this->rs.wcs);
+    this->buffered_queue.push(buff);
+    // lift to the configured clearance Z before moving over the part
+    // (same setting and Z1 default as ATCHandler; -1 is just below the Z limit switch)
+    float clearance_z = THEKERNEL->config->value(CHECKSUM("coordinate"), CHECKSUM("clearance_z"))->by_default(-1.0F)->as_number();
+    snprintf(buff, sizeof(buff), "G53 G0 Z%1.3f", clearance_z);
+    this->buffered_queue.push(buff);
+    if (this->rs.spindle != 5 && this->rs.s > 0) {
+        snprintf(buff, sizeof(buff), "M%d S%1.0f", this->rs.spindle, this->rs.s);
+        this->buffered_queue.push(buff);
+        this->buffered_queue.push("G4 P3"); // let the spindle reach speed
+    }
+    if (this->rs.has_x || this->rs.has_y) {
+        snprintf(buff, sizeof(buff), "G0 X%1.4f Y%1.4f", this->rs.x, this->rs.y);
+        this->buffered_queue.push(buff);
+    }
+    if (this->rs.has_z) {
+        // rapid to 2 mm (or 0.1 in) above the target Z, then feed down
+        snprintf(buff, sizeof(buff), "G0 Z%1.4f", this->rs.z + (this->rs.metric ? 2.0F : 0.1F));
+        this->buffered_queue.push(buff);
+        snprintf(buff, sizeof(buff), "G1 Z%1.4f F%1.1f", this->rs.z, this->rs.f > 0 ? this->rs.f : 100.0F);
+        this->buffered_queue.push(buff);
+    } else if (this->rs.f > 0) {
+        snprintf(buff, sizeof(buff), "G1 F%1.1f", this->rs.f);
+        this->buffered_queue.push(buff);
+    }
+    // back to the job's modal motion and distance mode
+    this->buffered_queue.push(this->rs.motion == 0 ? "G0" : "G1");
+    if (!this->rs.absolute) this->buffered_queue.push("G91");
 }
 
 void Player::on_halt(void* argument)
@@ -139,6 +367,32 @@ void Player::on_second_tick(void *)
     }
 
     if(this->playing_file) this->elapsed_secs++;
+
+    if (!this->plr_enabled) return;
+    // tell about an interrupted job once after boot
+    if (!this->plr_boot_checked && ++this->plr_tick >= 3) {
+        this->plr_boot_checked = true;
+        this->plr_tick = 0;
+        string name;
+        unsigned long line;
+        if (!this->playing_file && this->plr_read(name, line)) {
+            THEKERNEL->streams->printf("Interrupted job: %s at line %lu. Home the machine and send resume_job to continue, or resume_job clear.\r\n", name.c_str(), line);
+        }
+        return;
+    }
+    if (!this->playing_file || this->filename.empty()) return;
+    if (!this->plr_active) {
+        this->plr_start(this->filename);
+        this->plr_tick = 0;
+        return;
+    }
+    if (this->scan_until > 0) return;	// still reading up to a resume line, nothing executed yet
+    if (++this->plr_tick < this->plr_save_s) return;
+    this->plr_tick = 0;
+    // the line of the move being executed; lines read ahead into the queue are not done yet
+    unsigned long line = THECONVEYOR->get_running_line();
+    if (line == 0) line = this->played_lines;
+    if (line > 0 && line != this->plr_saved_line) this->plr_write_line(line);
 }
 
 // extract any options found on line, terminates args at the space before the first option (-v)
@@ -332,6 +586,8 @@ void Player::on_console_line_received( void *argument )
         this->suspend_command( possible_command, new_message.stream );
     }else if (cmd == "resume") {
         this->resume_command( possible_command, new_message.stream );
+    }else if (cmd == "resume_job") {
+        this->resume_job_command( possible_command, new_message.stream );
     }else if (cmd == "goto") {
     	this->goto_command( possible_command, new_message.stream );
     }else if (cmd == "buffer") {
@@ -416,6 +672,14 @@ void Player::goto_command( string parameters, StreamOutput *stream )
         this->goto_line = strtol(line_str.c_str(), &ptr, 10);
         this->goto_line = this->goto_line < 1 ? 1 : this->goto_line;
         stream->printf("Goto line %lu...\r\n", this->goto_line);
+
+        this->scan_until = 0;
+        if (this->resume_restore_state && this->goto_line > 1) {
+            // read the file from the start without executing it, to rebuild the state at the target line
+            this->begin_state_scan(this->goto_line);
+            this->goto_line = 1;
+            stream->printf("Reading lines 1-%lu to restore the machine state\r\n", this->scan_until - 1);
+        }
         
 		// send goto CMD request
 	    uint8_t request_data[6];
@@ -469,6 +733,7 @@ void Player::goto_command( string parameters, StreamOutput *stream )
         g_request_lines = played_lines;		//lsf add 2026.03.16
         this->playing_lines = played_lines; //zqq modify 2026.08.04
         bfilend = false; //zqq modify 2026.08.04
+        if (this->scan_until > 0) this->goto_line = this->scan_until;
         stream->printf("Info:Goto line successed,current line is :%lu.\r\n", this->goto_line); //zqq modify 2026.08.04
     }
 }
@@ -523,6 +788,13 @@ void Player::abort_command( string parameters, StreamOutput *stream )
         stream->printf("Not currently playing\r\n");
         return;
     }
+    // a user abort forgets the job; an abort caused by a halt (alarm, e-stop) keeps it for resume_job
+    if (this->plr_active) {
+        if (parameters == "1") this->plr_active = false;
+        else this->plr_clear();
+    }
+    this->scan_until = 0;
+    this->plr_pending_line = 0;
 
 //    this->playing_file = false;
 //    this->played_cnt = 0;
@@ -724,6 +996,12 @@ void Player::on_main_loop(void *argument)
 			    
                 this->abort_progress_report_count = 0; //zqq modify 2026.08.03
 				this->playing_file = true;	
+				// resume_job: read up to the saved line, restore the state there, then continue
+				if (this->plr_pending_line > 1) {
+					this->begin_state_scan(this->plr_pending_line);
+					THEKERNEL->streams->printf("Reading lines 1-%lu to restore the machine state\r\n", this->plr_pending_line - 1);
+				}
+				this->plr_pending_line = 0;
 			}
 			else
 			{
@@ -771,6 +1049,23 @@ void Player::on_main_loop(void *argument)
             gcode_buffer_queue.pop(popdata, 64);
             popdata[63] = '\0';
             string data(popdata);
+            if (this->scan_until > 0) {
+                if (played_lines + 1 < this->scan_until) {
+                    // before the target line: only collect state
+                    this->scan_resume_line(data);
+                    played_cnt += data.size();
+                    played_lines += 1;
+                    this->playing_lines = played_lines;
+                    return;
+                }
+                // target line reached: restore the state, then run this line
+                this->scan_until = 0;
+                this->queue_resume_restore();
+                if (!is_empty_gcode_line(data)) this->buffered_queue.push(data);
+                played_cnt += data.size();
+                played_lines += 1;
+                return;
+            }
             if (!is_empty_gcode_line(data)) { //zqq add 2026.05.20. skip execute for empty line
 	            message.message = data;
 	            message.stream = this->current_stream == nullptr ? &(StreamOutput::NullStream) : this->current_stream;
@@ -848,6 +1143,7 @@ void Player::on_main_loop(void *argument)
 	            this->reply_stream = NULL; 
 	        }
 
+	        if (this->plr_active) this->plr_clear();
 	        bool bbb = true; 
 	        PublicData::set_value( atc_handler_checksum, set_job_complete_checksum, &bbb ); 
 	        bfilend = false;

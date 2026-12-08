@@ -792,6 +792,27 @@ void Kernel::unregister_for_event(_EVENT_ENUM id_event, Module *mod)
     }
 }
 
+bool Kernel::eeprom_write_page(uint8_t page, const uint8_t *data, uint8_t len)
+{
+    if (len > EEP_MAX_PAGE_SIZE) len = EEP_MAX_PAGE_SIZE;
+    return this->iic_page_write(page, len, (unsigned char *)data) == 0;
+}
+
+void Kernel::eeprom_read(uint8_t page, uint8_t *data, size_t len)
+{
+    short address = page * EEP_MAX_PAGE_SIZE;
+    this->i2c->start();
+    this->i2c->write(0xA0);
+    this->i2c->write((unsigned char)(address >> 8));
+    this->i2c->write((unsigned char)(address & 0xff));
+    this->i2c->start();
+    this->i2c->write(0xA1);
+    for (size_t i = 0; i < len; i++) {
+        data[i] = this->i2c->read(i + 1 < len);
+    }
+    this->i2c->stop();
+}
+
 void Kernel::read_eeprom_data()
 {
 	size_t size = sizeof(EEPROM_data);
