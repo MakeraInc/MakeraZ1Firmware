@@ -187,6 +187,10 @@ private:
     float manual_change_x;
     float manual_change_y;
 
+    // where to park after a job finishes (machine coordinates, NAN = do not move)
+    float park_x;
+    float park_y;
+
     struct atc_tool {
     	int num;
     	float mx_mm;
