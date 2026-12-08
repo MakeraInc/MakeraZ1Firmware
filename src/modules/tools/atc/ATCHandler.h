@@ -5,6 +5,8 @@ using namespace std;
 #include "Module.h"
 #include <vector>
 #include <queue>
+#include <map>
+#include <string>
 #include "Pin.h"
 
 class ATCHandler : public Module
@@ -108,6 +110,10 @@ private:
     void beep_complete();
     void beep_alarm();
     void beep_tool_change(int tool);
+    void print_tool_description(int tool);
+
+    // tool descriptions collected from the job's comments, shown when asking for a manual tool change
+    std::map<int, std::string> tool_descriptions;
     void beep_error();
 
     std::queue<string> script_queue;

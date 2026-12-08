@@ -9,6 +9,7 @@
 #define set_ref_tool_mz_checksum	CHECKSUM("set_ref_tool_mz")
 #define get_atc_pin_status_checksum	CHECKSUM("get_atc_pin_status")
 #define set_job_complete_checksum	CHECKSUM("set_job_complete")
+#define set_tool_description_checksum	CHECKSUM("set_tool_description")
 
 #define set_serial_rx_irq_checksum	CHECKSUM("set_serial_rx_irq")
 
@@ -22,6 +23,12 @@ struct tool_status {
 	float cur_tool_mz;
 	float ref_tool_mz;
 	float tool_offset;
+};
+
+// tool description from a job comment, e.g. "(T1 Chamfering Bit D=3.175)"
+struct tool_description {
+	int tool;
+	const char *text;
 };
 
 #endif
