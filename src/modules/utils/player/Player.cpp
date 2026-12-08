@@ -605,6 +605,30 @@ void Player::abort_command( string parameters, StreamOutput *stream )
 
 }
 
+// "(T1  Chamfering Bit D=3.175)" or "; T1-1.5mm Flat End" -> tool 1 and its description
+static bool parse_tool_comment(const string& data, int *tool, string *desc)
+{
+    size_t i = data.find_first_not_of(" \t");
+    if (i == string::npos || (data[i] != '(' && data[i] != ';')) return false;
+    i = data.find_first_not_of(" \t", i + 1);
+    if (i == string::npos || (data[i] != 'T' && data[i] != 't')) return false;
+    size_t d = i + 1;
+    int n = 0;
+    while (d < data.size() && data[d] >= '0' && data[d] <= '9' && d - i <= 3) {
+        n = n * 10 + (data[d] - '0');
+        d++;
+    }
+    if (d == i + 1 || d >= data.size()) return false;
+    if (data[d] != ' ' && data[d] != '\t' && data[d] != '-' && data[d] != ':') return false;
+    size_t s = data.find_first_not_of(" \t-:", d);
+    if (s == string::npos) return false;
+    size_t e = data.find_last_not_of(" \t\r\n)");
+    if (e == string::npos || e < s) return false;
+    *tool = n;
+    *desc = data.substr(s, e - s + 1);
+    return true;
+}
+
 static bool is_empty_gcode_line(const string& data) //zqq add 2026.05.20.
 {
     if (data.empty()) {
@@ -771,6 +795,14 @@ void Player::on_main_loop(void *argument)
             gcode_buffer_queue.pop(popdata, 64);
             popdata[63] = '\0';
             string data(popdata);
+            int comment_tool;
+            string comment_desc;
+            if (parse_tool_comment(data, &comment_tool, &comment_desc)) {
+                struct tool_description td;
+                td.tool = comment_tool;
+                td.text = comment_desc.c_str();
+                PublicData::set_value(atc_handler_checksum, set_tool_description_checksum, &td);
+            }
             if (!is_empty_gcode_line(data)) { //zqq add 2026.05.20. skip execute for empty line
 	            message.message = data;
 	            message.stream = this->current_stream == nullptr ? &(StreamOutput::NullStream) : this->current_stream;
