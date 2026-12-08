@@ -122,6 +122,11 @@ class Player : public Module {
         string last_filename;
         string after_suspend_gcode;
         string before_resume_gcode;
+        // G-code run before and after every job, "_" = space, "|" = new line
+        string start_gcode;
+        string end_gcode;
+        bool end_gcode_done;
+        void queue_gcode_lines(const string &lines);
         string on_boot_gcode;
         StreamOutput* current_stream;
         StreamOutput* reply_stream;

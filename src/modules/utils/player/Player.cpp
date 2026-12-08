@@ -70,6 +70,7 @@ extern const unsigned short crc_table[256];
 unsigned long g_request_lines=0;
 volatile bool g_play_data_resend_pending = false; //zqq add 2026.05.20.
 static bool bfilend = false; //zqq modify 2026.08.04
+static bool is_empty_gcode_line(const string& data);
 char queue_storage[14560] __attribute__((section("AHBSRAM1")));	//lsf modify 2026.11.04
 
 StaticQueue gcode_buffer_queue(queue_storage, MAXGCODEQUNE, 65);	//lsf modify 2026.11.04
@@ -110,9 +111,31 @@ void Player::on_module_loaded()
     this->before_resume_gcode = THEKERNEL->config->value(before_resume_gcode_checksum)->by_default("")->as_string();
     std::replace( this->after_suspend_gcode.begin(), this->after_suspend_gcode.end(), '_', ' '); // replace _ with space
     std::replace( this->before_resume_gcode.begin(), this->before_resume_gcode.end(), '_', ' '); // replace _ with space
+
+    // e.g. "start_gcode M3_S12000|G4_P3" runs "M3 S12000" then "G4 P3" before every job
+    this->start_gcode = THEKERNEL->config->value(CHECKSUM("start_gcode"))->by_default("")->as_string();
+    this->end_gcode = THEKERNEL->config->value(CHECKSUM("end_gcode"))->by_default("")->as_string();
+    std::replace( this->start_gcode.begin(), this->start_gcode.end(), '_', ' ');
+    std::replace( this->end_gcode.begin(), this->end_gcode.end(), '_', ' ');
+    this->end_gcode_done = false;
     this->leave_heaters_on = THEKERNEL->config->value(leave_heaters_on_suspend_checksum)->by_default(false)->as_bool();
 
     this->laser_clustering = THEKERNEL->config->value(laser_module_clustering_checksum)->by_default(false)->as_bool();
+}
+
+// split "a|b|c" and queue each line to run before the next line of the job
+void Player::queue_gcode_lines(const string &lines)
+{
+    size_t start = 0;
+    while (start < lines.size()) {
+        size_t end = lines.find('|', start);
+        if (end == string::npos) end = lines.size();
+        string line = lines.substr(start, end - start);
+        if (!is_empty_gcode_line(line)) {
+            this->buffered_queue.push(line);
+        }
+        start = end + 1;
+    }
 }
 
 void Player::on_halt(void* argument)
@@ -724,6 +747,10 @@ void Player::on_main_loop(void *argument)
 			    
                 this->abort_progress_report_count = 0; //zqq modify 2026.08.03
 				this->playing_file = true;	
+				// user start G-code runs before the first line of the job
+				this->end_gcode_done = false;
+				this->clear_buffered_queue();
+				this->queue_gcode_lines(this->start_gcode);
 			}
 			else
 			{
@@ -830,8 +857,16 @@ void Player::on_main_loop(void *argument)
 		}
 		this->play_cmd_tpye = 0;
         
+		if(bfilend && gcode_buffer_queue.empty() && !this->end_gcode_done && !this->end_gcode.empty())
+		{
+			// user end G-code runs after the last line of the job, before it is reported as done
+			this->end_gcode_done = true;
+			this->queue_gcode_lines(this->end_gcode);
+			return;
+		}
 		if(bfilend && gcode_buffer_queue.empty())
 		{
+			this->end_gcode_done = false;
 			bplay_finish_pending = true; //zqq modify 2026.06.05
 			THEKERNEL->conveyor->wait_for_idle(); 
 
