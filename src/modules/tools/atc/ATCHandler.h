@@ -178,6 +178,10 @@ private:
     float clearance_y;
     float clearance_z;
 
+    // where to park after a job finishes (machine coordinates, NAN = do not move)
+    float park_x;
+    float park_y;
+
     struct atc_tool {
     	int num;
     	float mx_mm;

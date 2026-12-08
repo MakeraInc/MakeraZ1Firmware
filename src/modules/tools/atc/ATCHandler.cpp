@@ -1589,6 +1589,10 @@ void ATCHandler::on_config_reload(void *argument)
 		this->toolrack_offset_y = THEKERNEL->config->value(coordinate_checksum, toolrack_offset_y_checksum)->by_default(196  )->as_number();
 	}
 	
+	// optional park position after a job finishes (machine coordinates)
+	this->park_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_x"))->by_default(NAN)->as_number();
+	this->park_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_y"))->by_default(NAN)->as_number();
+
 	atc_tools.clear();
 	if(THEKERNEL->factory_set->FuncSetting & (1<<3))	//for CE1 expand
 	{
@@ -3222,6 +3226,13 @@ void ATCHandler::on_set_public_data(void* argument)
 		{
 	        this->beep_complete();
 	        pdr->set_taken();
+	        // park at the configured position: lift Z first, then move X and Y
+	        if (!isnan(this->park_x) || !isnan(this->park_y)) {
+	        	THEROBOT->push_state();
+	        	rapid_move(true, NAN, NAN, this->clearance_z, NAN, NAN);
+	        	rapid_move(true, this->park_x, this->park_y, NAN, NAN, NAN);
+	        	THEROBOT->pop_state();
+	        }
 	        // set auto clean bed
 	        if (THEKERNEL->get_bedclean_mode()){
 				struct SerialMessage message;
