@@ -178,6 +178,9 @@ private:
     float clearance_y;
     float clearance_z;
 
+    float manual_change_x;
+    float manual_change_y;
+
     struct atc_tool {
     	int num;
     	float mx_mm;
