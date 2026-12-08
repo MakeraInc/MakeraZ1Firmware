@@ -156,6 +156,22 @@ class Player : public Module {
         unsigned long scan_until;
         void scan_resume_line(const string &line);
         void queue_resume_restore();
+        void begin_state_scan(unsigned long n);
+
+        // power loss resume (power_loss_resume, power_loss_save_s)
+        void resume_job_command(string parameters, StreamOutput *stream);
+        void plr_start(const string &name);
+        void plr_write_line(unsigned long line);
+        void plr_clear();
+        bool plr_read(string &name, unsigned long &line);
+        unsigned long plr_saved_line;
+        unsigned long plr_pending_line;
+        int plr_save_s;
+        int plr_tick;
+        unsigned short plr_name_crc;
+        bool plr_enabled;
+        bool plr_active;
+        bool plr_boot_checked;
         string on_boot_gcode;
         StreamOutput* current_stream;
         StreamOutput* reply_stream;
