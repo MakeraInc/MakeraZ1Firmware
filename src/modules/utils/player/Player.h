@@ -163,6 +163,15 @@ class Player : public Module {
         unsigned short int RemoteCrc;
         uint8_t current_motion_mode;
         float saved_position[3]; // only saves XYZ
+
+        // pause on overheating (temperature_control.<name>.pause_temp)
+        void overheat_pause_job();
+        float overheat_temp;
+        float overheat_resume_below;
+        float overheat_rpm;
+        uint16_t overheat_sensor;
+        bool overheat_request;
+        bool overheat_paused;
         float slope;
         std::map<uint16_t, float> saved_temperatures;
         unsigned char play_cmd_tpye;
