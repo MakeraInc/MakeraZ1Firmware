@@ -116,7 +116,129 @@ void Player::on_module_loaded()
     this->resume_restore_state = THEKERNEL->config->value(CHECKSUM("resume_restore_state"))->by_default(false)->as_bool();
     this->scan_until = 0;
 
+    // power loss resume: keep the running job and line in the EEPROM
+    this->plr_enabled = THEKERNEL->config->value(CHECKSUM("power_loss_resume"))->by_default(false)->as_bool();
+    this->plr_save_s = THEKERNEL->config->value(CHECKSUM("power_loss_save_s"))->by_default(5)->as_number();
+    if (this->plr_save_s < 1) this->plr_save_s = 1;
+    this->plr_active = false;
+    this->plr_boot_checked = false;
+    this->plr_tick = 0;
+    this->plr_saved_line = 0;
+    this->plr_pending_line = 0;
+    this->plr_name_crc = 0;
+
     this->laser_clustering = THEKERNEL->config->value(laser_module_clustering_checksum)->by_default(false)->as_bool();
+}
+
+// start reading the job without executing it until line n, then restore the state there
+void Player::begin_state_scan(unsigned long n)
+{
+    this->scan_until = n;
+    this->rs.metric = true;
+    this->rs.absolute = true;
+    this->rs.wcs = 54;
+    this->rs.motion = 0;
+    this->rs.tool = -1;
+    this->rs.pending_tool = -1;
+    this->rs.spindle = 5;
+    this->rs.s = 0;
+    this->rs.f = 0;
+    this->rs.x = this->rs.y = this->rs.z = 0;
+    this->rs.has_x = this->rs.has_y = this->rs.has_z = false;
+}
+
+/*
+ * Power loss resume: the running job's file name and the line of the move
+ * being executed are kept in the EEPROM (it keeps its contents without power).
+ * Page PLR_LINE_PAGE: magic, line, file name CRC, record CRC.
+ * Pages PLR_NAME_PAGE..+3: the file name (up to 127 characters).
+ * The line page is rewritten every power_loss_save_s seconds while a job runs.
+ */
+#define PLR_LINE_PAGE   40
+#define PLR_NAME_PAGE   41
+#define PLR_NAME_PAGES  4
+#define PLR_MAGIC       0x524C
+
+void Player::plr_write_line(unsigned long line)
+{
+    uint8_t d[10];
+    d[0] = PLR_MAGIC >> 8; d[1] = PLR_MAGIC & 0xFF;
+    d[2] = line >> 24; d[3] = line >> 16; d[4] = line >> 8; d[5] = line;
+    d[6] = this->plr_name_crc >> 8; d[7] = this->plr_name_crc & 0xFF;
+    unsigned short crc = crc16_ccitt(d, 8);
+    d[8] = crc >> 8; d[9] = crc & 0xFF;
+    if (THEKERNEL->eeprom_write_page(PLR_LINE_PAGE, d, sizeof(d))) this->plr_saved_line = line;
+}
+
+void Player::plr_start(const string &name)
+{
+    uint8_t buf[PLR_NAME_PAGES * 32];
+    memset(buf, 0, sizeof(buf));
+    size_t n = name.size() < sizeof(buf) - 1 ? name.size() : sizeof(buf) - 1;
+    memcpy(buf, name.data(), n);
+    this->plr_name_crc = crc16_ccitt(buf, n);
+    for (int i = 0; i < PLR_NAME_PAGES; i++) {
+        THEKERNEL->eeprom_write_page(PLR_NAME_PAGE + i, buf + i * 32, 32);
+        wait(0.01);	// EEPROM write cycle
+    }
+    this->plr_write_line(1);
+    this->plr_active = true;
+}
+
+void Player::plr_clear()
+{
+    uint8_t d[2] = {0, 0};
+    THEKERNEL->eeprom_write_page(PLR_LINE_PAGE, d, sizeof(d));
+    this->plr_active = false;
+    this->plr_saved_line = 0;
+}
+
+// read a saved record; false if there is none
+bool Player::plr_read(string &name, unsigned long &line)
+{
+    uint8_t d[10];
+    THEKERNEL->eeprom_read(PLR_LINE_PAGE, d, sizeof(d));
+    if (((d[0] << 8) | d[1]) != PLR_MAGIC) return false;
+    if (crc16_ccitt(d, 8) != (unsigned int)((d[8] << 8) | d[9])) return false;
+    line = ((unsigned long)d[2] << 24) | ((unsigned long)d[3] << 16) | ((unsigned long)d[4] << 8) | d[5];
+    uint8_t buf[PLR_NAME_PAGES * 32];
+    THEKERNEL->eeprom_read(PLR_NAME_PAGE, buf, sizeof(buf));
+    buf[sizeof(buf) - 1] = 0;
+    size_t n = strlen((char *)buf);
+    if (n == 0 || crc16_ccitt(buf, n) != (unsigned int)((d[6] << 8) | d[7])) return false;
+    name.assign((char *)buf, n);
+    return line > 0;
+}
+
+void Player::resume_job_command(string parameters, StreamOutput *stream)
+{
+    string opt = shift_parameter(parameters);
+    string name;
+    unsigned long line = 0;
+    bool have = this->plr_read(name, line);
+
+    if (opt == "clear") {
+        if (this->playing_file) { stream->printf("Can not clear while a job is running\r\n"); return; }
+        if (have) this->plr_clear();
+        stream->printf("Interrupted job cleared\r\n");
+        return;
+    }
+    if (!have) {
+        stream->printf("No interrupted job\r\n");
+        return;
+    }
+    if (opt == "info" || this->playing_file) {
+        stream->printf("Interrupted job: %s at line %lu\r\n", name.c_str(), line);
+        if (this->playing_file) stream->printf("A job is running, abort it first\r\n");
+        return;
+    }
+    if (!THEROBOT->is_homed_all_axes()) {
+        stream->printf("Home the machine first, then run resume_job\r\n");
+        return;
+    }
+    stream->printf("Resuming %s from line %lu\r\n", name.c_str(), line);
+    this->plr_pending_line = line;
+    this->play_command(name, stream);
 }
 
 // collect modal state from one job line without executing it
@@ -244,6 +366,32 @@ void Player::on_second_tick(void *)
     }
 
     if(this->playing_file) this->elapsed_secs++;
+
+    if (!this->plr_enabled) return;
+    // tell about an interrupted job once after boot
+    if (!this->plr_boot_checked && ++this->plr_tick >= 3) {
+        this->plr_boot_checked = true;
+        this->plr_tick = 0;
+        string name;
+        unsigned long line;
+        if (!this->playing_file && this->plr_read(name, line)) {
+            THEKERNEL->streams->printf("Interrupted job: %s at line %lu. Home the machine and send resume_job to continue, or resume_job clear.\r\n", name.c_str(), line);
+        }
+        return;
+    }
+    if (!this->playing_file || this->filename.empty()) return;
+    if (!this->plr_active) {
+        this->plr_start(this->filename);
+        this->plr_tick = 0;
+        return;
+    }
+    if (this->scan_until > 0) return;	// still reading up to a resume line, nothing executed yet
+    if (++this->plr_tick < this->plr_save_s) return;
+    this->plr_tick = 0;
+    // the line of the move being executed; lines read ahead into the queue are not done yet
+    unsigned long line = THECONVEYOR->get_running_line();
+    if (line == 0) line = this->played_lines;
+    if (line > 0 && line != this->plr_saved_line) this->plr_write_line(line);
 }
 
 // extract any options found on line, terminates args at the space before the first option (-v)
@@ -437,6 +585,8 @@ void Player::on_console_line_received( void *argument )
         this->suspend_command( possible_command, new_message.stream );
     }else if (cmd == "resume") {
         this->resume_command( possible_command, new_message.stream );
+    }else if (cmd == "resume_job") {
+        this->resume_job_command( possible_command, new_message.stream );
     }else if (cmd == "goto") {
     	this->goto_command( possible_command, new_message.stream );
     }else if (cmd == "buffer") {
@@ -525,19 +675,8 @@ void Player::goto_command( string parameters, StreamOutput *stream )
         this->scan_until = 0;
         if (this->resume_restore_state && this->goto_line > 1) {
             // read the file from the start without executing it, to rebuild the state at the target line
-            this->scan_until = this->goto_line;
+            this->begin_state_scan(this->goto_line);
             this->goto_line = 1;
-            this->rs.metric = true;
-            this->rs.absolute = true;
-            this->rs.wcs = 54;
-            this->rs.motion = 0;
-            this->rs.tool = -1;
-            this->rs.pending_tool = -1;
-            this->rs.spindle = 5;
-            this->rs.s = 0;
-            this->rs.f = 0;
-            this->rs.x = this->rs.y = this->rs.z = 0;
-            this->rs.has_x = this->rs.has_y = this->rs.has_z = false;
             stream->printf("Reading lines 1-%lu to restore the machine state\r\n", this->scan_until - 1);
         }
         
@@ -648,6 +787,13 @@ void Player::abort_command( string parameters, StreamOutput *stream )
         stream->printf("Not currently playing\r\n");
         return;
     }
+    // a user abort forgets the job; an abort caused by a halt (alarm, e-stop) keeps it for resume_job
+    if (this->plr_active) {
+        if (parameters == "1") this->plr_active = false;
+        else this->plr_clear();
+    }
+    this->scan_until = 0;
+    this->plr_pending_line = 0;
 
 //    this->playing_file = false;
 //    this->played_cnt = 0;
@@ -849,6 +995,12 @@ void Player::on_main_loop(void *argument)
 			    
                 this->abort_progress_report_count = 0; //zqq modify 2026.08.03
 				this->playing_file = true;	
+				// resume_job: read up to the saved line, restore the state there, then continue
+				if (this->plr_pending_line > 1) {
+					this->begin_state_scan(this->plr_pending_line);
+					THEKERNEL->streams->printf("Reading lines 1-%lu to restore the machine state\r\n", this->plr_pending_line - 1);
+				}
+				this->plr_pending_line = 0;
 			}
 			else
 			{
@@ -990,6 +1142,7 @@ void Player::on_main_loop(void *argument)
 	            this->reply_stream = NULL; 
 	        }
 
+	        if (this->plr_active) this->plr_clear();
 	        bool bbb = true; 
 	        PublicData::set_value( atc_handler_checksum, set_job_complete_checksum, &bbb ); 
 	        bfilend = false;
