@@ -2,6 +2,7 @@
 #define PLAYERPUBLICACCESS_H
 
 #define player_checksum           CHECKSUM("player")
+#define overheat_pause_checksum   CHECKSUM("overheat_pause")
 #define is_playing_checksum       CHECKSUM("is_playing")
 #define is_suspended_checksum     CHECKSUM("is_suspended")
 #define abort_play_checksum       CHECKSUM("abort_play")
@@ -21,4 +22,11 @@ struct pad_progress {
     unsigned long elapsed_secs;
     std::string filename;
 };
+// request from a temperature control to pause the running job
+struct overheat_pause {
+    float temperature;
+    float resume_below;
+    uint16_t sensor;
+};
+
 #endif
