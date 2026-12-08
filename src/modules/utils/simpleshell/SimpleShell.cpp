@@ -816,6 +816,12 @@ void SimpleShell::diagnose_command( string parameters, StreamOutput *stream)
         n = snprintf(buf, sizeof(buf), "|G:%d", (int)pad.state);
         if(n > sizeof(buf)) n = sizeof(buf);
         str.append(buf, n);
+        // light level in percent as a separate field, so readers of "G" are unaffected.
+        // With a plain on/off light (no level) on reports 100.
+        int level = pad.state ? (pad.value > 0 ? (int)roundf(pad.value) : 100) : 0;
+        n = snprintf(buf, sizeof(buf), "|GL:%d", level);
+        if(n > sizeof(buf)) n = sizeof(buf);
+        str.append(buf, n);
     }    
     
     if( (CARVERA_AIR == THEKERNEL->factory_set->MachineModel) || ( MAKERA_Z1 == THEKERNEL->factory_set->MachineModel ) || ( MAKERA_Z1Pro == THEKERNEL->factory_set->MachineModel ))
