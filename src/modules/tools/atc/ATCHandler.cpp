@@ -1558,6 +1558,8 @@ void ATCHandler::on_config_reload(void *argument)
 	this->safe_z_mm = THEKERNEL->config->value(atc_checksum, safe_z_checksum)->by_default(-10)->as_number();
 	this->safe_z_empty_mm = THEKERNEL->config->value(atc_checksum, safe_z_empty_checksum)->by_default(-20)->as_number();
 	this->safe_z_offset_mm = THEKERNEL->config->value(atc_checksum, safe_z_offset_checksum)->by_default(10)->as_number();
+	// warn when a tool measures more than this many mm different from its last measurement (0 = off)
+	this->tool_length_warning_mm = THEKERNEL->config->value(atc_checksum, CHECKSUM("tool_length_warning_mm"))->by_default(0.0F)->as_number();
 	this->fast_z_rate = THEKERNEL->config->value(atc_checksum, fast_z_rate_checksum)->by_default(500)->as_number();
 	this->slow_z_rate = THEKERNEL->config->value(atc_checksum, slow_z_rate_checksum)->by_default(60)->as_number();
 	this->margin_rate = THEKERNEL->config->value(atc_checksum, margin_rate_checksum)->by_default(1000)->as_number();
@@ -1941,6 +1943,21 @@ void ATCHandler::set_tool_offset()
     std::tie(px, py, pz, ps) = THEROBOT->get_last_probe_position();
     if (ps == 1) {
         cur_tool_mz = pz;
+        // the tool being measured: during a manual change it is the target tool, otherwise the active one
+        int tool = (this->atc_status == CHANGE) ? this->target_tool : this->active_tool;
+        if (tool > 0 && tool != 9999) {
+            auto it = this->last_tool_mz.find(tool);
+            if (it != this->last_tool_mz.end() && this->tool_length_warning_mm > 0) {
+                float diff = pz - it->second;
+                if (fabsf(diff) > this->tool_length_warning_mm) {
+                    THEKERNEL->streams->printf("WARNING: T%d measured %.2f mm %s than last time (%.3f -> %.3f). Check that the right tool is inserted and clamped.\r\n",
+                        tool, fabsf(diff), diff > 0 ? "shorter" : "longer", it->second, pz);
+                }
+            }
+            if (this->last_tool_mz.size() < 20 || this->last_tool_mz.count(tool)) {
+                this->last_tool_mz[tool] = pz;
+            }
+        }
         if (ref_tool_mz < 0) {
         	tool_offset = cur_tool_mz - ref_tool_mz;
         	const float offset[3] = {0.0, 0.0, tool_offset};
