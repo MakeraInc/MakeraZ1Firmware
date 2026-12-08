@@ -121,6 +121,10 @@ void Player::on_module_loaded()
     this->scan_until = 0;
 
     this->laser_clustering = THEKERNEL->config->value(laser_module_clustering_checksum)->by_default(false)->as_bool();
+
+    // read the whole job before running it and refuse to start if a move leaves the soft endstops
+    this->soft_limit_check = THEKERNEL->config->value(CHECKSUM("soft_limit_check"))->by_default(false)->as_bool();
+    this->checking = false;
 }
 
 // collect modal state from one job line without executing it
@@ -505,11 +509,180 @@ void Player::play_command( string parameters, StreamOutput *stream )
 }
 
 // Goto a certain line when playing a file
+// soft limit check: start reading the job without executing it
+void Player::begin_limit_check()
+{
+    this->checking = true;
+    // the state the job starts from: current machine position and offsets
+    std::vector<Robot::wcs_t> v = THEROBOT->get_wcs_state();
+    uint8_t wcs = std::get<0>(v[0]);
+    for (int i = 0; i < 6 && (size_t)(i + 1) < v.size() - 2; i++) {
+        Robot::wcs_t o = v[i + 1];
+        this->lc.wcs[i][0] = std::get<X_AXIS>(o); this->lc.wcs[i][1] = std::get<Y_AXIS>(o); this->lc.wcs[i][2] = std::get<Z_AXIS>(o);
+    }
+    Robot::wcs_t g92 = v[v.size() - 2];
+    Robot::wcs_t tool = v[v.size() - 1];
+    for (int a = 0; a < 3; a++) {
+        this->lc.g92[a] = a == 0 ? std::get<X_AXIS>(g92) : a == 1 ? std::get<Y_AXIS>(g92) : std::get<Z_AXIS>(g92);
+        this->lc.tool[a] = a == 0 ? std::get<X_AXIS>(tool) : a == 1 ? std::get<Y_AXIS>(tool) : std::get<Z_AXIS>(tool);
+    }
+    this->lc.cur_wcs = wcs < 6 ? wcs : 0;
+    Robot::wcs_t m = THEROBOT->get_axis_position();
+    this->lc.mpos[0] = std::get<X_AXIS>(m); this->lc.mpos[1] = std::get<Y_AXIS>(m); this->lc.mpos[2] = std::get<Z_AXIS>(m);
+    this->lc.metric = !THEROBOT->inch_mode;
+    this->lc.absolute = THEROBOT->absolute_mode;
+    this->lc.motion = 0;
+    this->lc.z_known = true;
+    this->lc.stop = false;
+    for (int a = 0; a < 3; a++) {
+        this->lc.min[a] = 1e9F; this->lc.max[a] = -1e9F;
+        this->lc.lim_min[a] = THEROBOT->get_soft_endstop_min(a);
+        this->lc.lim_max[a] = THEROBOT->get_soft_endstop_max(a);
+    }
+    // with the rotary axis attached the Y travel is shorter (same as Robot)
+    if (((MAKERA_Z1 == THEKERNEL->factory_set->MachineModel) || (MAKERA_Z1Pro == THEKERNEL->factory_set->MachineModel)) && THEKERNEL->axis_is_on[A_AXIS]) {
+        this->lc.lim_min[1] = -160;
+    }
+    THEKERNEL->streams->printf("Checking the job against the soft limits...\r\n");
+}
+
+// machine position of one axis from a work coordinate
+float Player::lc_to_mcs(int axis, float w) const
+{
+    return w + this->lc.wcs[this->lc.cur_wcs][axis] - this->lc.g92[axis] + this->lc.tool[axis];
+}
+
+// check one machine position; false and an error message when outside the limits
+bool Player::lc_check_point(const float *p, unsigned long line)
+{
+    static const char names[3] = {'X', 'Y', 'Z'};
+    for (int a = 0; a < 3; a++) {
+        if (a == 2 && !this->lc.z_known) continue;
+        if (p[a] < this->lc.min[a]) this->lc.min[a] = p[a];
+        if (p[a] > this->lc.max[a]) this->lc.max[a] = p[a];
+        bool low = !isnan(this->lc.lim_min[a]) && p[a] < this->lc.lim_min[a] - 0.001F;
+        bool high = !isnan(this->lc.lim_max[a]) && p[a] > this->lc.lim_max[a] + 0.001F;
+        if (low || high) {
+            THEKERNEL->streams->printf("error: Job not started. Line %lu moves %c to %.3f (machine), outside the soft limit %.3f to %.3f\r\n",
+                line, names[a], p[a], this->lc.lim_min[a], this->lc.lim_max[a]);
+            return false;
+        }
+    }
+    return true;
+}
+
+// read one job line: follow modal state and positions, check the target of moves
+bool Player::check_limit_line(const string &raw, unsigned long line)
+{
+    // strip comments and read words
+    char letters[24];
+    float values[24];
+    int n = 0;
+    bool in_paren = false;
+    for (size_t i = 0; i < raw.size() && n < 24; i++) {
+        char c = raw[i];
+        if (in_paren) { if (c == ')') in_paren = false; continue; }
+        if (c == '(') { in_paren = true; continue; }
+        if (c == ';') break;
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if (c < 'A' || c > 'Z') continue;
+        char *end;
+        float v = strtof(raw.c_str() + i + 1, &end);
+        if (end == raw.c_str() + i + 1) continue;
+        letters[n] = c; values[n] = v; n++;
+        i = end - raw.c_str() - 1;
+    }
+    if (n == 0) return true;
+
+    bool g53 = false, g92 = false, has_axis = false, plane_xy = true;
+    bool has[3] = {false, false, false};
+    float target[3] = {0, 0, 0};
+    float ij[2] = {0, 0};
+    bool has_ij = false;
+    int motion = this->lc.motion;
+    for (int k = 0; k < n; k++) {
+        char c = letters[k];
+        float v = values[k];
+        if (c == 'G') {
+            int g = (int)roundf(v * 10);
+            switch (g) {
+                case 0: case 10: case 20: case 30: motion = g / 10; break;
+                case 170: plane_xy = true; break;
+                case 180: case 190: plane_xy = false; break;
+                case 200: this->lc.metric = false; break;
+                case 210: this->lc.metric = true; break;
+                case 530: g53 = true; break;
+                case 540: case 550: case 560: case 570: case 580: case 590: this->lc.cur_wcs = (g - 540) / 10; break;
+                case 900: this->lc.absolute = true; break;
+                case 910: this->lc.absolute = false; break;
+                case 920: g92 = true; break;
+                case 280: case 100: case 382: case 383: case 384: case 385: case 386:
+                    // homing, probing or offset changes inside the job: positions after this are unknown
+                    THEKERNEL->streams->printf("Soft limit check: line %lu (G%g) changes the position or offsets, the rest of the job is not checked\r\n", line, v);
+                    this->lc.stop = true;
+                    break;
+                default: break;
+            }
+        } else if (c == 'M' && ((int)v == 6 || (int)v == 495)) {
+            this->lc.z_known = false;	// a new tool length or a Z probe changes the Z offset
+        } else if (c == 'X' || c == 'Y' || c == 'Z') {
+            int a = c - 'X';
+            has[a] = true; has_axis = true;
+            target[a] = this->lc.metric ? v : v * 25.4F;
+        } else if (c == 'I' || c == 'J') {
+            ij[c - 'I'] = this->lc.metric ? v : v * 25.4F;
+            has_ij = true;
+        }
+    }
+    if (this->lc.stop) return true;
+    this->lc.motion = motion;
+    if (!has_axis) return true;
+
+    if (g92) {
+        // G92: the current position gets these work coordinates
+        for (int a = 0; a < 3; a++) {
+            if (!has[a]) continue;
+            this->lc.g92[a] = target[a] + this->lc.wcs[this->lc.cur_wcs][a] + this->lc.tool[a] - this->lc.mpos[a];
+        }
+        return true;
+    }
+
+    float start[3] = {this->lc.mpos[0], this->lc.mpos[1], this->lc.mpos[2]};
+    float end[3];
+    for (int a = 0; a < 3; a++) {
+        if (!has[a]) { end[a] = start[a]; continue; }
+        if (g53) end[a] = target[a];
+        else if (this->lc.absolute) end[a] = this->lc_to_mcs(a, target[a]);
+        else end[a] = start[a] + target[a];
+    }
+    if (!this->lc_check_point(end, line)) return false;
+
+    // arcs in the XY plane: also check the extreme points of the circle the arc passes
+    if ((motion == 2 || motion == 3) && plane_xy && has_ij) {
+        float cx = start[0] + ij[0], cy = start[1] + ij[1];
+        float r = sqrtf(ij[0] * ij[0] + ij[1] * ij[1]);
+        float a0 = atan2f(start[1] - cy, start[0] - cx);
+        float a1 = atan2f(end[1] - cy, end[0] - cx);
+        // sweep from a0 to a1 in the arc direction
+        float sweep = motion == 3 ? a1 - a0 : a0 - a1;
+        while (sweep <= 0.0001F) sweep += 2 * 3.14159265F;
+        for (int q = 0; q < 4; q++) {
+            float ang = q * 3.14159265F / 2;
+            float d = motion == 3 ? ang - a0 : a0 - ang;
+            while (d < 0) d += 2 * 3.14159265F;
+            while (d >= 2 * 3.14159265F) d -= 2 * 3.14159265F;
+            if (d <= sweep) {
+                float pt[3] = {cx + r * cosf(ang), cy + r * sinf(ang), end[2]};
+                if (!this->lc_check_point(pt, line)) return false;
+            }
+        }
+    }
+    for (int a = 0; a < 3; a++) this->lc.mpos[a] = end[a];
+    return true;
+}
+
 void Player::goto_command( string parameters, StreamOutput *stream )
 {	
-	static uint32_t starttime = 0;
-	unsigned short int crc;
-	
     if (!THEKERNEL->is_suspending()) {
         stream->printf("Can only jump when pausing!\r\n");
         return;
@@ -523,8 +696,18 @@ void Player::goto_command( string parameters, StreamOutput *stream )
     string line_str = shift_parameter(parameters);
     if (!line_str.empty()) {
         char *ptr = NULL;
-        this->goto_line = strtol(line_str.c_str(), &ptr, 10);
-        this->goto_line = this->goto_line < 1 ? 1 : this->goto_line;
+        unsigned long line = strtol(line_str.c_str(), &ptr, 10);
+        this->jump_to_line(line < 1 ? 1 : line, stream);
+    }
+}
+
+// ask the ESP to continue the job from this line; false if it did not answer
+bool Player::jump_to_line(unsigned long line, StreamOutput *stream)
+{
+	static uint32_t starttime = 0;
+	unsigned short int crc;
+	{
+        this->goto_line = line;
         stream->printf("Goto line %lu...\r\n", this->goto_line);
 
         this->scan_until = 0;
@@ -592,7 +775,7 @@ void Player::goto_command( string parameters, StreamOutput *stream )
             {
         		g_request_lines = played_lines;		//lsf add 2026.03.16
             	stream->printf("Error:Goto line failed,current line is :%lu.\r\n", played_lines);         
-            	return;
+            	return false;
             }   	
         }
         g_request_lines = played_lines;		//lsf add 2026.03.16
@@ -601,6 +784,7 @@ void Player::goto_command( string parameters, StreamOutput *stream )
         if (this->scan_until > 0) this->goto_line = this->scan_until;
         stream->printf("Info:Goto line successed,current line is :%lu.\r\n", this->goto_line); //zqq modify 2026.08.04
     }
+    return true;
 }
 
 void Player::progress_command( string parameters, StreamOutput *stream )
@@ -884,6 +1068,7 @@ void Player::on_main_loop(void *argument)
 			    
                 this->abort_progress_report_count = 0; //zqq modify 2026.08.03
 				this->playing_file = true;	
+				if (this->soft_limit_check) this->begin_limit_check();
 			}
 			else
 			{
@@ -931,6 +1116,17 @@ void Player::on_main_loop(void *argument)
             gcode_buffer_queue.pop(popdata, 64);
             popdata[63] = '\0';
             string data(popdata);
+            if (this->checking) {
+                // soft limit check: only read the line
+                played_lines += 1;
+                played_cnt += data.size();
+                if (!this->check_limit_line(data, played_lines)) {
+                    this->checking = false;
+                    this->abort_command("", &(StreamOutput::NullStream));
+                    return;
+                }
+                return;
+            }
             int comment_tool;
             string comment_desc;
             if (parse_tool_comment(data, &comment_tool, &comment_desc)) {
@@ -1015,6 +1211,17 @@ void Player::on_main_loop(void *argument)
 		}
 		this->play_cmd_tpye = 0;
         
+		if(bfilend && gcode_buffer_queue.empty() && this->checking)
+		{
+			this->checking = false;
+			THEKERNEL->streams->printf("Soft limit check passed (%lu lines, X %.1f to %.1f, Y %.1f to %.1f%s), starting the job\r\n",
+				played_lines, this->lc.min[0], this->lc.max[0], this->lc.min[1], this->lc.max[1], this->lc.z_known ? "" : ", Z checked up to the first tool change");
+			if (!this->jump_to_line(1, THEKERNEL->streams)) {
+				THEKERNEL->streams->printf("error: could not rewind the job after the soft limit check\r\n");
+				this->abort_command("", &(StreamOutput::NullStream));
+			}
+			return;
+		}
 		if(bfilend && gcode_buffer_queue.empty())
 		{
 			bplay_finish_pending = true; //zqq modify 2026.06.05
