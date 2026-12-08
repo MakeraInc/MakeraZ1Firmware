@@ -38,6 +38,12 @@ class TemperatureSwitch : public Module
         float get_highest_temperature();
         // get the corresponding temperature
         float get_temperature();
+        // fan power for a temperature: from the curve if configured, otherwise init + step per degree
+        float get_cooldown_power(float temp);
+        // temperature where the fan turns on
+        float get_on_temperature();
+        // drop back to the G-code requested fan value, or off if none
+        void release_fan();
 
         float temperatureswitch_threshold_temp;
         float temperatureswitch_cooldown_power_init;
@@ -45,6 +51,11 @@ class TemperatureSwitch : public Module
         float temperatureswitch_cooldown_power_laser;
         float playspindlefanvalue;
         uint16_t temperatureswitch_cooldown_delay;
+
+        // optional fan curve: power values at curve_start_temp, curve_start_temp + curve_step_temp, ...
+        std::vector<float> temperatureswitch_curve;
+        float temperatureswitch_curve_start_temp;
+        float temperatureswitch_curve_step_temp;
         uint16_t module_checksum;
 
         // temperatureswitch.hotend.switch

@@ -37,6 +37,9 @@ Author: Michael Hackney, mhackney@eclecticangler.com
 #define temperatureswitch_cooldown_power_step_checksum  CHECKSUM("cooldown_power_step")
 #define temperatureswitch_cooldown_power_laser_checksum CHECKSUM("cooldown_power_laser")
 #define temperatureswitch_cooldown_delay_checksum       CHECKSUM("cooldown_delay")
+#define temperatureswitch_curve_checksum                CHECKSUM("curve")
+#define temperatureswitch_curve_start_temp_checksum     CHECKSUM("curve_start_temp")
+#define temperatureswitch_curve_step_temp_checksum      CHECKSUM("curve_step_temp")
 
 #define temperatureswitch_switch_checksum               CHECKSUM("switch")
 #define designator_checksum                             CHECKSUM("designator")
@@ -92,6 +95,18 @@ TemperatureSwitch* TemperatureSwitch::load_config(uint16_t modcs)
     ts->temperatureswitch_cooldown_power_step = THEKERNEL->config->value(temperatureswitch_checksum, modcs, temperatureswitch_cooldown_power_step_checksum)->by_default(10.0f)->as_number();
     ts->temperatureswitch_cooldown_power_laser = THEKERNEL->config->value(temperatureswitch_checksum, modcs, temperatureswitch_cooldown_power_laser_checksum)->by_default(80.0f)->as_number();
     ts->temperatureswitch_cooldown_delay = THEKERNEL->config->value(temperatureswitch_checksum, modcs, temperatureswitch_cooldown_delay_checksum)->by_default(180)->as_number();
+    // optional fan curve, e.g. "curve 20,35,50,75,100" = power at 20C, 30C, 40C, 50C, 60C ("off" = not used)
+    string curve = THEKERNEL->config->value(temperatureswitch_checksum, modcs, temperatureswitch_curve_checksum)->by_default("")->as_string();
+    // anything not starting with a number (e.g. "off") means no curve
+    if (!curve.empty() && ((curve[0] >= '0' && curve[0] <= '9') || curve[0] == '.')) {
+        ts->temperatureswitch_curve = parse_number_list(curve.c_str());
+    }
+    ts->temperatureswitch_curve_start_temp = THEKERNEL->config->value(temperatureswitch_checksum, modcs, temperatureswitch_curve_start_temp_checksum)->by_default(20.0f)->as_number();
+    ts->temperatureswitch_curve_step_temp = THEKERNEL->config->value(temperatureswitch_checksum, modcs, temperatureswitch_curve_step_temp_checksum)->by_default(10.0f)->as_number();
+    if (ts->temperatureswitch_curve_step_temp <= 0) {
+        ts->temperatureswitch_curve_step_temp = 10.0f;
+    }
+
     ts->playspindlefanvalue = THEKERNEL->config->value( playspindlefanvalue_checksum )->by_default(30)->as_number();
     THEKERNEL->set_PlaySpindleFanValue(ts->playspindlefanvalue);
 
@@ -155,8 +170,8 @@ void TemperatureSwitch::on_second_tick(void *argument)
 	    	}
 	    	else if(THEKERNEL->is_PlaySpindleFan()){
 		    	float padvalue = 0;
-		    	if (current_temp >= this->temperatureswitch_threshold_temp) {
-			    	padvalue = temperatureswitch_cooldown_power_init + (current_temp - temperatureswitch_threshold_temp) * temperatureswitch_cooldown_power_step;
+		    	if (current_temp >= this->get_on_temperature()) {
+			    	padvalue = this->get_cooldown_power(current_temp);
 					struct pad_switch pad;
 				    bool ok = false;
 				    ok = PublicData::get_value(switch_checksum, this->temperatureswitch_switch_cs, 0, &pad);
@@ -176,12 +191,12 @@ void TemperatureSwitch::on_second_tick(void *argument)
 	    }
 	    else
 	    {
-		    if (current_temp >= this->temperatureswitch_threshold_temp) {
+		    if (current_temp >= this->get_on_temperature()) {
 		    	struct pad_switch pad;
 		    	ok = PublicData::get_value(switch_checksum, this->temperatureswitch_switch_cs, 0, &pad); //zqq modify 2026.07.21
 		    	if (ok) { //zqq modify 2026.07.21
 		    		pad.state = true;
-		    		float tempvalue = temperatureswitch_cooldown_power_init + (current_temp - temperatureswitch_threshold_temp) * temperatureswitch_cooldown_power_step; //zqq modify 2026.07.21
+		    		float tempvalue = this->get_cooldown_power(current_temp); //zqq modify 2026.07.21
 		    		pad.value = (pad.manualvalue > tempvalue) ? pad.manualvalue : tempvalue; //zqq modify 2026.07.21
 			    	ok = PublicData::set_value(switch_checksum, this->temperatureswitch_switch_cs, state_value_checksum, &pad); //zqq modify 2026.07.21
 		    	} //zqq modify 2026.07.21
@@ -192,11 +207,7 @@ void TemperatureSwitch::on_second_tick(void *argument)
 		    } else {
 		    	if (cooldown_delay_counter == -77)
 		    	{
-		    		bool switch_state = false;
-	    		    ok = PublicData::set_value(switch_checksum, this->temperatureswitch_switch_cs, state_checksum, &switch_state);
-	    		    if (!ok) {
-					   	THEKERNEL->streams->printf("Error turn off fan.\r\n");
-	    		    }
+		    		this->release_fan();
 	    			cooldown_delay_counter = -1;
 		    	}
 		    	if (cooldown_delay_counter == -88 || cooldown_delay_counter == -99) {
@@ -204,17 +215,59 @@ void TemperatureSwitch::on_second_tick(void *argument)
 		    	} else if (cooldown_delay_counter >= 0) {
 		    		cooldown_delay_counter ++;
 		    		if (cooldown_delay_counter > temperatureswitch_cooldown_delay) {
-		    			bool switch_state = false;
-		    		    ok = PublicData::set_value(switch_checksum, this->temperatureswitch_switch_cs, state_checksum, &switch_state);
-		    		    if (!ok) {
-						   	THEKERNEL->streams->printf("Error turn off fan.\r\n");
-		    		    }
+		    			this->release_fan();
 		    			cooldown_delay_counter = -1;
 		    		}
 		    	}
 			}
 		}		
 	}
+}
+
+// temperature no longer needs the fan: fall back to the G-code requested value (M106 S...) if any, otherwise turn it off
+void TemperatureSwitch::release_fan()
+{
+    struct pad_switch pad;
+    bool ok = PublicData::get_value(switch_checksum, this->temperatureswitch_switch_cs, 0, &pad);
+    if (ok && pad.manualvalue > 0) {
+        pad.state = true;
+        pad.value = pad.manualvalue;
+        ok = PublicData::set_value(switch_checksum, this->temperatureswitch_switch_cs, state_value_checksum, &pad);
+    } else {
+        bool switch_state = false;
+        ok = PublicData::set_value(switch_checksum, this->temperatureswitch_switch_cs, state_checksum, &switch_state);
+    }
+    if (!ok) {
+        THEKERNEL->streams->printf("Error turn off fan.\r\n");
+    }
+}
+
+float TemperatureSwitch::get_on_temperature()
+{
+    if (this->temperatureswitch_curve.empty()) {
+        return this->temperatureswitch_threshold_temp;
+    }
+    return this->temperatureswitch_curve_start_temp;
+}
+
+float TemperatureSwitch::get_cooldown_power(float temp)
+{
+    if (this->temperatureswitch_curve.empty()) {
+        return temperatureswitch_cooldown_power_init + (temp - temperatureswitch_threshold_temp) * temperatureswitch_cooldown_power_step;
+    }
+
+    // linear interpolation between curve points, clamped to the first and last value
+    float pos = (temp - this->temperatureswitch_curve_start_temp) / this->temperatureswitch_curve_step_temp;
+    size_t last = this->temperatureswitch_curve.size() - 1;
+    if (pos <= 0) {
+        return this->temperatureswitch_curve[0];
+    }
+    if (pos >= last) {
+        return this->temperatureswitch_curve[last];
+    }
+    size_t i = (size_t)pos;
+    float frac = pos - i;
+    return this->temperatureswitch_curve[i] + (this->temperatureswitch_curve[i + 1] - this->temperatureswitch_curve[i]) * frac;
 }
 
 float TemperatureSwitch::get_temperature()
