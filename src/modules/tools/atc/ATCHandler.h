@@ -191,6 +191,10 @@ private:
     float park_x;
     float park_y;
 
+    // tool setter position for manual tool change (machine coordinates)
+    float tool_setter_x;
+    float tool_setter_y;
+
     struct atc_tool {
     	int num;
     	float mx_mm;
