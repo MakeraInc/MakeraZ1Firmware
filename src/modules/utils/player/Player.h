@@ -119,6 +119,23 @@ class Player : public Module {
         void SendMessage(char cmd, char* s, int size , StreamOutput *stream);
 
         string filename;
+
+        // soft limit check before a job (soft_limit_check)
+        void begin_limit_check();
+        bool check_limit_line(const string &raw, unsigned long line);
+        bool lc_check_point(const float *p, unsigned long line);
+        float lc_to_mcs(int axis, float w) const;
+        bool jump_to_line(unsigned long line, StreamOutput *stream);
+        struct {
+            float wcs[6][3];
+            float g92[3], tool[3], mpos[3];
+            float min[3], max[3], lim_min[3], lim_max[3];
+            int cur_wcs;
+            int motion;
+            bool metric, absolute, z_known, stop;
+        } lc;
+        bool soft_limit_check;
+        bool checking;
         string last_filename;
         string after_suspend_gcode;
         string before_resume_gcode;
