@@ -2047,6 +2047,7 @@ void ATCHandler::on_gcode_received(void *argument)
 					set_inner_playing(true);
 					this->clear_script_queue();
 					gcode->stream->printf("Please change the tool to: T%d\r\n", new_tool);
+					this->print_tool_description(new_tool);
 					// just pick up tool
 					atc_status = CHANGE;
 					this->target_tool = new_tool;
@@ -3218,6 +3219,18 @@ void ATCHandler::on_set_public_data(void* argument)
 	
 	if((CARVERA_AIR == THEKERNEL->factory_set->MachineModel) || ( MAKERA_Z1 == THEKERNEL->factory_set->MachineModel ) || (MAKERA_Z1Pro == THEKERNEL->factory_set->MachineModel))
 	{
+		if(pdr->second_element_is(set_tool_description_checksum))
+		{
+			struct tool_description *d = static_cast<tool_description *>(pdr->get_data_ptr());
+			if (d->tool >= 0 && d->text != nullptr) {
+				// keep memory bounded: at most 20 tools, 48 characters each
+				if (this->tool_descriptions.size() < 20 || this->tool_descriptions.count(d->tool)) {
+					this->tool_descriptions[d->tool] = std::string(d->text).substr(0, 48);
+				}
+			}
+			pdr->set_taken();
+			return;
+		}
 		if(pdr->second_element_is(set_job_complete_checksum)) 
 		{
 	        this->beep_complete();
@@ -3231,6 +3244,14 @@ void ATCHandler::on_set_public_data(void* argument)
 			}
 	    }
 	}    
+}
+
+void ATCHandler::print_tool_description(int tool)
+{
+	auto it = this->tool_descriptions.find(tool);
+	if (it != this->tool_descriptions.end()) {
+		THEKERNEL->streams->printf("Tool T%d: %s\r\n", tool, it->second.c_str());
+	}
 }
 
 bool ATCHandler::get_inner_playing() const
