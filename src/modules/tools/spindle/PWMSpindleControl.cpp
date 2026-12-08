@@ -17,6 +17,8 @@
 #include "system_LPC17xx.h"
 #include "PublicDataRequest.h"
 #include "SpindlePublicAccess.h"
+#include "TemperatureControlPublicAccess.h"
+#include "PublicData.h"
 #include "utils.h"
 
 #include "libs/Pin.h"
@@ -82,12 +84,11 @@ void PWMSpindleControl::on_module_loaded()
     stall_count_rpm = THEKERNEL->config->value(spindle_checksum, spindle_stall_count_rpm_checksum)->by_default(8000)->as_number();
     stall_alarm_rpm = THEKERNEL->config->value(spindle_checksum, spindle_stall_alarm_rpm_checksum)->by_default(5000)->as_number();
     acc_ratio      = THEKERNEL->config->value(spindle_checksum, spindle_acc_ratio_checksum)->by_default(1.0f)->as_number();
-    // optional warm-up: when the spindle has been off for at least warmup_idle_min minutes,
-    // run it at 50% and then 75% of the requested speed for warmup_s seconds in total (0 = off)
-    warmup_idle_s  = THEKERNEL->config->value(spindle_checksum, CHECKSUM("warmup_idle_min"))->by_default(0)->as_number() * 60;
-    warmup_s       = THEKERNEL->config->value(spindle_checksum, CHECKSUM("warmup_s"))->by_default(30)->as_number();
-    idle_secs      = 0xFFFF0000;	// a spindle that was never on since boot is cold
-    idle_tick      = us_ticker_read();
+    // optional warm-up: when the spindle is colder than warmup_below_temp, ramp the speed
+    // linearly from warmup_start_percent to the requested speed over warmup_s seconds (0 = off)
+    warmup_below_temp = THEKERNEL->config->value(spindle_checksum, CHECKSUM("warmup_below_temp"))->by_default(0.0F)->as_number();
+    warmup_s          = THEKERNEL->config->value(spindle_checksum, CHECKSUM("warmup_s"))->by_default(30)->as_number();
+    warmup_start      = confine(THEKERNEL->config->value(spindle_checksum, CHECKSUM("warmup_start_percent"))->by_default(25.0F)->as_number(), 0.0F, 100.0F) / 100.0F;
     alarm_pin.from_string(THEKERNEL->config->value(spindle_checksum, spindle_alarm_pin_checksum)->by_default("nc")->as_string())->as_input();
 
     // Smoothing value is low pass filter time constant in seconds.
@@ -243,18 +244,25 @@ void PWMSpindleControl::dwell_s(int seconds) {
 }
 
 void PWMSpindleControl::turn_on() {
-    bool warmup = warmup_idle_s > 0 && warmup_s >= 2 && idle_secs >= (uint32_t)warmup_idle_s && target_rpm > 0;
+    // warm up only when the spindle temperature is known and below the setting
+    float temp = NAN;
+    if (warmup_below_temp > 0 && warmup_s >= 1 && target_rpm > 0) {
+        struct pad_temperature t;
+        if (PublicData::get_value(temperature_control_checksum, current_temperature_checksum, spindle_temperature_checksum, &t)) {
+            temp = t.current_temperature;
+        }
+    }
+    bool warmup = !isnan(temp) && !isinf(temp) && temp < warmup_below_temp;
     spindle_on = true;
     THEKERNEL->spindleon = true;
-    idle_secs = 0;
     if (warmup) {
         float rpm = target_rpm;
-        THEKERNEL->streams->printf("Spindle warm-up: %d s before running at %d RPM\n", warmup_s, (int)rpm);
-        target_rpm = rpm * 0.5F;
-        dwell_s(warmup_s / 2);
-        if (!THEKERNEL->is_halted() && spindle_on) {
-            target_rpm = rpm * 0.75F;
-            dwell_s(warmup_s - warmup_s / 2);
+        THEKERNEL->streams->printf("Spindle warm-up: %1.1f C is below %1.1f C, ramping to %d RPM over %d s\n", temp, warmup_below_temp, (int)rpm, warmup_s);
+        // linear sweep, one step per second
+        for (int i = 0; i < warmup_s; i++) {
+            if (THEKERNEL->is_halted() || !spindle_on) break;
+            target_rpm = rpm * (warmup_start + (1.0F - warmup_start) * i / warmup_s);
+            dwell_s(1);
         }
         target_rpm = rpm;
     }
@@ -376,13 +384,6 @@ bool PWMSpindleControl::get_stall(void)
 
 void PWMSpindleControl::on_idle(void *argument)
 {
-	// count whole seconds the spindle is off, for the warm-up
-	uint32_t elapsed_us = us_ticker_read() - idle_tick;
-	if (elapsed_us >= 1000000) {
-		uint32_t secs = elapsed_us / 1000000;
-		idle_tick += secs * 1000000;
-		if (!spindle_on && idle_secs < 0xFFFF0000) idle_secs += secs;
-	}
 
 	if(THEKERNEL->is_halted()) return;
 	// check spindle alarm
