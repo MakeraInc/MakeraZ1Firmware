@@ -82,6 +82,12 @@ void PWMSpindleControl::on_module_loaded()
     stall_count_rpm = THEKERNEL->config->value(spindle_checksum, spindle_stall_count_rpm_checksum)->by_default(8000)->as_number();
     stall_alarm_rpm = THEKERNEL->config->value(spindle_checksum, spindle_stall_alarm_rpm_checksum)->by_default(5000)->as_number();
     acc_ratio      = THEKERNEL->config->value(spindle_checksum, spindle_acc_ratio_checksum)->by_default(1.0f)->as_number();
+    // optional warm-up: when the spindle has been off for at least warmup_idle_min minutes,
+    // run it at 50% and then 75% of the requested speed for warmup_s seconds in total (0 = off)
+    warmup_idle_s  = THEKERNEL->config->value(spindle_checksum, CHECKSUM("warmup_idle_min"))->by_default(0)->as_number() * 60;
+    warmup_s       = THEKERNEL->config->value(spindle_checksum, CHECKSUM("warmup_s"))->by_default(30)->as_number();
+    idle_secs      = 0xFFFF0000;	// a spindle that was never on since boot is cold
+    idle_tick      = us_ticker_read();
     alarm_pin.from_string(THEKERNEL->config->value(spindle_checksum, spindle_alarm_pin_checksum)->by_default("nc")->as_string())->as_input();
 
     // Smoothing value is low pass filter time constant in seconds.
@@ -227,9 +233,31 @@ uint32_t PWMSpindleControl::on_update_speed(uint32_t dummy)
     return 0;
 }
 
+void PWMSpindleControl::dwell_s(int seconds) {
+    char buf[32];
+    size_t n = snprintf(buf, sizeof(buf), "G4S%d", seconds);
+    if(n > sizeof(buf)) n= sizeof(buf);
+    string g(buf, n);
+    Gcode gcode(g, &(StreamOutput::NullStream));
+    THEKERNEL->call_event(ON_GCODE_RECEIVED, &gcode);
+}
+
 void PWMSpindleControl::turn_on() {
+    bool warmup = warmup_idle_s > 0 && warmup_s >= 2 && idle_secs >= (uint32_t)warmup_idle_s && target_rpm > 0;
     spindle_on = true;
     THEKERNEL->spindleon = true;
+    idle_secs = 0;
+    if (warmup) {
+        float rpm = target_rpm;
+        THEKERNEL->streams->printf("Spindle warm-up: %d s before running at %d RPM\n", warmup_s, (int)rpm);
+        target_rpm = rpm * 0.5F;
+        dwell_s(warmup_s / 2);
+        if (!THEKERNEL->is_halted() && spindle_on) {
+            target_rpm = rpm * 0.75F;
+            dwell_s(warmup_s - warmup_s / 2);
+        }
+        target_rpm = rpm;
+    }
     if (delay_on_s > 0) {
         char buf[80];
         size_t n = snprintf(buf, sizeof(buf), "G4P%d", delay_on_s);
@@ -348,6 +376,14 @@ bool PWMSpindleControl::get_stall(void)
 
 void PWMSpindleControl::on_idle(void *argument)
 {
+	// count whole seconds the spindle is off, for the warm-up
+	uint32_t elapsed_us = us_ticker_read() - idle_tick;
+	if (elapsed_us >= 1000000) {
+		uint32_t secs = elapsed_us / 1000000;
+		idle_tick += secs * 1000000;
+		if (!spindle_on && idle_secs < 0xFFFF0000) idle_secs += secs;
+	}
+
 	if(THEKERNEL->is_halted()) return;
 	// check spindle alarm
     if (this->get_alarm()) {
