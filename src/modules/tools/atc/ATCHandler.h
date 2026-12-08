@@ -5,6 +5,7 @@ using namespace std;
 #include "Module.h"
 #include <vector>
 #include <queue>
+#include <map>
 #include "Pin.h"
 
 class ATCHandler : public Module
@@ -199,6 +200,10 @@ private:
     float ref_tool_mz;
     float cur_tool_mz;
     float tool_offset;
+
+    // last measured length (probe Z) per tool, to warn when a tool measures very differently
+    std::map<int, float> last_tool_mz;
+    float tool_length_warning_mm;
     int beep_state;
     int beep_count;
 
