@@ -47,6 +47,12 @@ class TemperatureControl : public Module {
 
         float target_temperature;
         float max_temp, min_temp;
+        // print a warning once above this temperature, before max_temp halts the machine (0 = off)
+        float warning_temp;
+        bool warning_shown;
+        // pause a running job above this temperature (0 = off)
+        float pause_temp;
+        bool pause_requested;
 
         float preset1;
         float preset2;

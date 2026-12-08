@@ -85,6 +85,8 @@
 #define toolrack_z_checksum			CHECKSUM("toolrack_z")
 #define clearance_x_checksum		CHECKSUM("clearance_x")
 #define clearance_y_checksum		CHECKSUM("clearance_y")
+#define manual_change_x_checksum	CHECKSUM("manual_change_x")
+#define manual_change_y_checksum	CHECKSUM("manual_change_y")
 #define clearance_z_checksum		CHECKSUM("clearance_z")
 
 ATCHandler::ATCHandler()
@@ -131,7 +133,7 @@ void ATCHandler::fill_change_scripts(int new_tool, bool clear_z) {
 	this->script_queue.push(buff);
 
     // move x and y to active tool position
-	snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(anchor1_x + toolrack_offset_x + 132), THEROBOT->from_millimeters(anchor1_y + toolrack_offset_y));
+	snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(manual_change_x), THEROBOT->from_millimeters(manual_change_y));
 	this->script_queue.push(buff);
 
 	this->script_queue.push("M497.2");
@@ -257,13 +259,9 @@ void ATCHandler::fill_cali_scripts(bool is_probe, bool clear_z) {
 	}
 	else	//Manual Tool Change
 	{
-		if(CARVERA_AIR == THEKERNEL->factory_set->MachineModel)
+		if((CARVERA_AIR == THEKERNEL->factory_set->MachineModel) || (MAKERA_Z1 == THEKERNEL->factory_set->MachineModel) || (MAKERA_Z1Pro == THEKERNEL->factory_set->MachineModel))
 		{
-			snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(anchor1_x + 280), THEROBOT->from_millimeters(anchor1_y + 196));
-		}
-		else if((MAKERA_Z1 == THEKERNEL->factory_set->MachineModel) || (MAKERA_Z1Pro == THEKERNEL->factory_set->MachineModel))
-		{
-			snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(anchor1_x + 181), THEROBOT->from_millimeters(anchor1_y + 181));
+			snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(tool_setter_x), THEROBOT->from_millimeters(tool_setter_y));
 		}
 	}
 	this->script_queue.push(buff);
@@ -1556,6 +1554,10 @@ void ATCHandler::on_config_reload(void *argument)
 	this->safe_z_mm = THEKERNEL->config->value(atc_checksum, safe_z_checksum)->by_default(-10)->as_number();
 	this->safe_z_empty_mm = THEKERNEL->config->value(atc_checksum, safe_z_empty_checksum)->by_default(-20)->as_number();
 	this->safe_z_offset_mm = THEKERNEL->config->value(atc_checksum, safe_z_offset_checksum)->by_default(10)->as_number();
+	// warn when a tool measures more than this many mm different from its last measurement (0 = off)
+	this->tool_length_warning_mm = THEKERNEL->config->value(atc_checksum, CHECKSUM("tool_length_warning_mm"))->by_default(0.0F)->as_number();
+	// manual tool change: before changing, re-measure the finished tool and halt if it got shorter by more than this (0 = off)
+	this->tool_break_mm = THEKERNEL->config->value(atc_checksum, CHECKSUM("tool_break_mm"))->by_default(0.0F)->as_number();
 	this->fast_z_rate = THEKERNEL->config->value(atc_checksum, fast_z_rate_checksum)->by_default(500)->as_number();
 	this->slow_z_rate = THEKERNEL->config->value(atc_checksum, slow_z_rate_checksum)->by_default(60)->as_number();
 	this->margin_rate = THEKERNEL->config->value(atc_checksum, margin_rate_checksum)->by_default(1000)->as_number();
@@ -1589,6 +1591,23 @@ void ATCHandler::on_config_reload(void *argument)
 		this->toolrack_offset_y = THEKERNEL->config->value(coordinate_checksum, toolrack_offset_y_checksum)->by_default(196  )->as_number();
 	}
 	
+	// manual tool change position (machine coordinates)
+	// X defaults to the middle of the X travel (soft endstop min to max -1), Y to the previous fixed position
+	float travel_x_min = THEKERNEL->config->value(CHECKSUM("soft_endstop"), CHECKSUM("x_min"))->by_default(-371.0F)->as_number();
+	this->manual_change_x = THEKERNEL->config->value(coordinate_checksum, manual_change_x_checksum)->by_default((travel_x_min + -1.0F) / 2.0F)->as_number();
+	this->manual_change_y = THEKERNEL->config->value(coordinate_checksum, manual_change_y_checksum)->by_default(this->anchor1_y + this->toolrack_offset_y)->as_number();
+
+	// optional park position after a job finishes (machine coordinates)
+	this->park_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_x"))->by_default(NAN)->as_number();
+	this->park_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_y"))->by_default(NAN)->as_number();
+
+	// tool setter position for manual tool change machines (machine coordinates).
+	// Defaults keep the fixed offsets from anchor 1 used before.
+	float setter_dx = (CARVERA_AIR == THEKERNEL->factory_set->MachineModel) ? 280 : 181;
+	float setter_dy = (CARVERA_AIR == THEKERNEL->factory_set->MachineModel) ? 196 : 181;
+	this->tool_setter_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("tool_setter_x"))->by_default(this->anchor1_x + setter_dx)->as_number();
+	this->tool_setter_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("tool_setter_y"))->by_default(this->anchor1_y + setter_dy)->as_number();
+
 	atc_tools.clear();
 	if(THEKERNEL->factory_set->FuncSetting & (1<<3))	//for CE1 expand
 	{
@@ -1933,6 +1952,21 @@ void ATCHandler::set_tool_offset()
     std::tie(px, py, pz, ps) = THEROBOT->get_last_probe_position();
     if (ps == 1) {
         cur_tool_mz = pz;
+        // the tool being measured: during a manual change it is the target tool, otherwise the active one
+        int tool = (this->atc_status == CHANGE) ? this->target_tool : this->active_tool;
+        if (tool > 0 && tool != 9999) {
+            auto it = this->last_tool_mz.find(tool);
+            if (it != this->last_tool_mz.end() && this->tool_length_warning_mm > 0) {
+                float diff = pz - it->second;
+                if (fabsf(diff) > this->tool_length_warning_mm) {
+                    THEKERNEL->streams->printf("WARNING: T%d measured %.2f mm %s than last time (%.3f -> %.3f). Check that the right tool is inserted and clamped.\r\n",
+                        tool, fabsf(diff), diff > 0 ? "shorter" : "longer", it->second, pz);
+                }
+            }
+            if (this->last_tool_mz.size() < 20 || this->last_tool_mz.count(tool)) {
+                this->last_tool_mz[tool] = pz;
+            }
+        }
         if (ref_tool_mz < 0) {
         	tool_offset = cur_tool_mz - ref_tool_mz;
         	const float offset[3] = {0.0, 0.0, tool_offset};
@@ -1940,6 +1974,45 @@ void ATCHandler::set_tool_offset()
         }
     }
 
+}
+
+void ATCHandler::fill_break_check_scripts()
+{
+	char buff[100];
+	this->script_queue.push("M497.3");
+	snprintf(buff, sizeof(buff), "G53 G0 Z%.3f", THEROBOT->from_millimeters(this->clearance_z));
+	this->script_queue.push(buff);
+	snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(tool_setter_x), THEROBOT->from_millimeters(tool_setter_y));
+	this->script_queue.push(buff);
+	// fast probe, retract, slow probe: same moves as the tool calibration
+	snprintf(buff, sizeof(buff), "G38.6 Z%.3f F%.3f", toolrack_z, probe_fast_rate);
+	this->script_queue.push(buff);
+	snprintf(buff, sizeof(buff), "G91 G0 Z%.3f", THEROBOT->from_millimeters(probe_retract_mm));
+	this->script_queue.push(buff);
+	snprintf(buff, sizeof(buff), "G38.6 Z%.3f F%.3f", -1 - probe_retract_mm, probe_slow_rate);
+	this->script_queue.push(buff);
+	// compare, halts if the tool got shorter
+	this->script_queue.push("M493.4");
+	snprintf(buff, sizeof(buff), "G53 G0 Z%.3f", THEROBOT->from_millimeters(this->clearance_z));
+	this->script_queue.push(buff);
+}
+
+void ATCHandler::check_tool_break()
+{
+	float px, py, pz;
+	uint8_t ps;
+	std::tie(px, py, pz, ps) = THEROBOT->get_last_probe_position();
+	if (ps != 1) return;	// a failed probe already raised its own alarm
+	// a shorter tool triggers the setter lower, so pz is more negative
+	float shorter = this->cur_tool_mz - pz;
+	if (shorter > this->tool_break_mm) {
+		THEKERNEL->streams->printf("ALARM: T%d is %.2f mm shorter than when it was measured (%.3f -> %.3f). The tool may be broken.\r\n",
+			this->active_tool, shorter, this->cur_tool_mz, pz);
+		THEKERNEL->set_halt_reason(MANUAL);
+		THEKERNEL->call_event(ON_HALT, nullptr);
+	} else {
+		THEKERNEL->streams->printf("T%d OK (%.2f mm difference)\r\n", this->active_tool, shorter);
+	}
 }
 
 void ATCHandler::on_gcode_received(void *argument)
@@ -2046,7 +2119,15 @@ void ATCHandler::on_gcode_received(void *argument)
 					THEROBOT->get_axis_position(last_pos, 3);
 					set_inner_playing(true);
 					this->clear_script_queue();
+					// optional broken tool check: measure the tool that just finished
+					// and compare it with its length when it was inserted
+					bool break_check = this->tool_break_mm > 0 && this->active_tool > 0 && this->active_tool < 1000 && this->cur_tool_mz < 0;
+					if (break_check) {
+						gcode->stream->printf("Checking T%d for breakage...\r\n", this->active_tool);
+						this->fill_break_check_scripts();
+					}
 					gcode->stream->printf("Please change the tool to: T%d\r\n", new_tool);
+					this->print_tool_description(new_tool);
 					// just pick up tool
 					atc_status = CHANGE;
 					this->target_tool = new_tool;
@@ -2211,6 +2292,9 @@ void ATCHandler::on_gcode_received(void *argument)
 			if (gcode->subcode == 0 || gcode->subcode == 1) {
 				// set tooll offset
 				set_tool_offset();
+			} else if (gcode->subcode == 4) {
+				// compare the measured length with the length when the tool was inserted
+				check_tool_break();
 			} else if (gcode->subcode == 2) {
 				// set new tool
 				if (gcode->has_letter('T')) {
@@ -3218,10 +3302,29 @@ void ATCHandler::on_set_public_data(void* argument)
 	
 	if((CARVERA_AIR == THEKERNEL->factory_set->MachineModel) || ( MAKERA_Z1 == THEKERNEL->factory_set->MachineModel ) || (MAKERA_Z1Pro == THEKERNEL->factory_set->MachineModel))
 	{
+		if(pdr->second_element_is(set_tool_description_checksum))
+		{
+			struct tool_description *d = static_cast<tool_description *>(pdr->get_data_ptr());
+			if (d->tool >= 0 && d->text != nullptr) {
+				// keep memory bounded: at most 20 tools, 48 characters each
+				if (this->tool_descriptions.size() < 20 || this->tool_descriptions.count(d->tool)) {
+					this->tool_descriptions[d->tool] = std::string(d->text).substr(0, 48);
+				}
+			}
+			pdr->set_taken();
+			return;
+		}
 		if(pdr->second_element_is(set_job_complete_checksum)) 
 		{
 	        this->beep_complete();
 	        pdr->set_taken();
+	        // park at the configured position: lift Z first, then move X and Y
+	        if (!isnan(this->park_x) || !isnan(this->park_y)) {
+	        	THEROBOT->push_state();
+	        	rapid_move(true, NAN, NAN, this->clearance_z, NAN, NAN);
+	        	rapid_move(true, this->park_x, this->park_y, NAN, NAN, NAN);
+	        	THEROBOT->pop_state();
+	        }
 	        // set auto clean bed
 	        if (THEKERNEL->get_bedclean_mode()){
 				struct SerialMessage message;
@@ -3231,6 +3334,14 @@ void ATCHandler::on_set_public_data(void* argument)
 			}
 	    }
 	}    
+}
+
+void ATCHandler::print_tool_description(int tool)
+{
+	auto it = this->tool_descriptions.find(tool);
+	if (it != this->tool_descriptions.end()) {
+		THEKERNEL->streams->printf("Tool T%d: %s\r\n", tool, it->second.c_str());
+	}
 }
 
 bool ATCHandler::get_inner_playing() const

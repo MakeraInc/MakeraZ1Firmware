@@ -5,6 +5,8 @@ using namespace std;
 #include "Module.h"
 #include <vector>
 #include <queue>
+#include <map>
+#include <string>
 #include "Pin.h"
 
 class ATCHandler : public Module
@@ -106,8 +108,15 @@ private:
 
     void rapid_move(bool mc, float x, float y, float z, float a, float b);
     void beep_complete();
+    void fill_break_check_scripts();
+    void check_tool_break();
+    float tool_break_mm;
     void beep_alarm();
     void beep_tool_change(int tool);
+    void print_tool_description(int tool);
+
+    // tool descriptions collected from the job's comments, shown when asking for a manual tool change
+    std::map<int, std::string> tool_descriptions;
     void beep_error();
 
     std::queue<string> script_queue;
@@ -178,6 +187,17 @@ private:
     float clearance_y;
     float clearance_z;
 
+    float manual_change_x;
+    float manual_change_y;
+
+    // where to park after a job finishes (machine coordinates, NAN = do not move)
+    float park_x;
+    float park_y;
+
+    // tool setter position for manual tool change (machine coordinates)
+    float tool_setter_x;
+    float tool_setter_y;
+
     struct atc_tool {
     	int num;
     	float mx_mm;
@@ -199,6 +219,10 @@ private:
     float ref_tool_mz;
     float cur_tool_mz;
     float tool_offset;
+
+    // last measured length (probe Z) per tool, to warn when a tool measures very differently
+    std::map<int, float> last_tool_mz;
+    float tool_length_warning_mm;
     int beep_state;
     int beep_count;
 

@@ -34,6 +34,8 @@ public:
     void dump_queue(void);
     void flush_queue(void);
     float get_current_feedrate() const { return current_feedrate; }
+    // G-code line of the block being executed, 0 when the queue is empty
+    unsigned int get_running_line();
     void force_queue() { check_queue(true); }
 
     friend class Planner; // for queue

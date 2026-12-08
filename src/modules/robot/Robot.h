@@ -58,6 +58,8 @@ class Robot : public Module {
         void get_current_machine_position(float *pos) const;
         void print_position(uint8_t subcode, std::string& buf, bool ignore_extruders=false) const;
         uint8_t get_current_wcs() const { return current_wcs; }
+        float get_soft_endstop_min(int axis) const { return soft_endstop_enabled ? soft_endstop_min[axis] : __builtin_nanf(""); }
+        float get_soft_endstop_max(int axis) const { return soft_endstop_enabled ? soft_endstop_max[axis] : __builtin_nanf(""); }
         std::vector<wcs_t> get_wcs_state() const;
         std::tuple<float, float, float, uint8_t> get_last_probe_position() const { return last_probe_position; }
         void set_last_probe_position(std::tuple<float, float, float, uint8_t> p) { last_probe_position = p; }

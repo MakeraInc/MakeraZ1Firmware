@@ -254,6 +254,9 @@ class Kernel {
         uint16_t get_PlaySpindleFanValue() const { return Play_SpindleFan_value; }
 
         void read_eeprom_data();
+        // raw access to one 32 byte EEPROM page, for small records outside EEPROM_data
+        bool eeprom_write_page(uint8_t page, const uint8_t *data, uint8_t len);
+        void eeprom_read(uint8_t page, uint8_t *data, size_t len);
         void write_eeprom_data();
         void erase_eeprom_data();
         void check_eeprom_data();

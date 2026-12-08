@@ -119,9 +119,59 @@ class Player : public Module {
         void SendMessage(char cmd, char* s, int size , StreamOutput *stream);
 
         string filename;
+
+        // soft limit check before a job (soft_limit_check)
+        void begin_limit_check();
+        bool check_limit_line(const string &raw, unsigned long line);
+        bool lc_check_point(const float *p, unsigned long line);
+        float lc_to_mcs(int axis, float w) const;
+        bool jump_to_line(unsigned long line, StreamOutput *stream);
+        struct {
+            float wcs[6][3];
+            float g92[3], tool[3], mpos[3];
+            float min[3], max[3], lim_min[3], lim_max[3];
+            int cur_wcs;
+            int motion;
+            bool metric, absolute, z_known, stop;
+        } lc;
+        bool soft_limit_check;
+        bool checking;
         string last_filename;
         string after_suspend_gcode;
         string before_resume_gcode;
+
+        // goto with state restore: lines before scan_until are only read to collect the machine state
+        struct resume_state {
+            bool metric;        // G21 / G20
+            bool absolute;      // G90 / G91
+            int wcs;            // 54..59
+            int motion;         // 0 or 1 (last G0/G1, arcs count as 1)
+            int tool;           // last T with M6, -1 = none
+            int pending_tool;   // T word seen without M6 yet
+            int spindle;        // 3, 4 or 5
+            float s, f, x, y, z;
+            bool has_x, has_y, has_z;
+        } rs;
+        bool resume_restore_state;
+        unsigned long scan_until;
+        void scan_resume_line(const string &line);
+        void queue_resume_restore();
+        void begin_state_scan(unsigned long n);
+
+        // power loss resume (power_loss_resume, power_loss_save_s)
+        void resume_job_command(string parameters, StreamOutput *stream);
+        void plr_start(const string &name);
+        void plr_write_line(unsigned long line);
+        void plr_clear();
+        bool plr_read(string &name, unsigned long &line);
+        unsigned long plr_saved_line;
+        unsigned long plr_pending_line;
+        int plr_save_s;
+        int plr_tick;
+        unsigned short plr_name_crc;
+        bool plr_enabled;
+        bool plr_active;
+        bool plr_boot_checked;
         string on_boot_gcode;
         StreamOutput* current_stream;
         StreamOutput* reply_stream;
@@ -146,6 +196,15 @@ class Player : public Module {
         unsigned short int RemoteCrc;
         uint8_t current_motion_mode;
         float saved_position[3]; // only saves XYZ
+
+        // pause on overheating (temperature_control.<name>.pause_temp)
+        void overheat_pause_job();
+        float overheat_temp;
+        float overheat_resume_below;
+        float overheat_rpm;
+        uint16_t overheat_sensor;
+        bool overheat_request;
+        bool overheat_paused;
         float slope;
         std::map<uint16_t, float> saved_temperatures;
         unsigned char play_cmd_tpye;

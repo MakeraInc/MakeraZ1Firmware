@@ -33,6 +33,7 @@
 #include "PT100_E3D.h"
 
 #include "MRI_Hooks.h"
+#include "PlayerPublicAccess.h"
 
 #define UNDEFINED -1
 
@@ -173,7 +174,12 @@ void TemperatureControl::load_config()
 
     // Max and min temperatures we are not allowed to get over (Safety)
     this->max_temp = THEKERNEL->config->value(temperature_control_checksum, this->name_checksum, max_temp_checksum)->by_default(300)->as_number();
+    this->warning_temp = THEKERNEL->config->value(temperature_control_checksum, this->name_checksum, CHECKSUM("warning_temp"))->by_default(0.0F)->as_number();
+    this->warning_shown = false;
     this->min_temp = THEKERNEL->config->value(temperature_control_checksum, this->name_checksum, min_temp_checksum)->by_default(0)->as_number();
+    // pause a running job (spindle off, Z lifted) at this temperature, before max_temp halts the machine (0 = off)
+    this->pause_temp = THEKERNEL->config->value(temperature_control_checksum, this->name_checksum, CHECKSUM("pause_temp"))->by_default(0.0F)->as_number();
+    this->pause_requested = false;
 
     // Heater pin
     this->heater_pin.from_string( THEKERNEL->config->value(temperature_control_checksum, this->name_checksum, heater_pin_checksum)->by_default("nc")->as_string());
@@ -556,6 +562,31 @@ void TemperatureControl::on_second_tick(void *argument)
 	if (this->readonly) {
 	    if(THEKERNEL->is_halted()) return;
 	    float temperature = sensor->get_temperature();
+		// early warning before the overheat halt; shown once, re-armed 2 degrees below the warning temperature
+		if (this->warning_temp > 0 && !isinf(temperature)) {
+			if (!this->warning_shown && temperature >= this->warning_temp && temperature <= max_temp) {
+				THEKERNEL->streams->printf("WARNING: %s temperature %1.1f°C is above %1.1f°C, the machine halts at %1.1f°C\n",
+					this->name_checksum == spindle_temperature_checksum ? "Spindle" : (this->name_checksum == power_temperature_checksum ? "Power cabinet" : this->designator.c_str()),
+					temperature, this->warning_temp, max_temp);
+				this->warning_shown = true;
+			} else if (this->warning_shown && temperature < this->warning_temp - 2.0F) {
+				this->warning_shown = false;
+			}
+		}
+		// ask the player to pause the job; re-armed 5 degrees below the pause temperature
+		if (this->pause_temp > 0 && !isinf(temperature)) {
+			if (!this->pause_requested && temperature >= this->pause_temp && temperature <= max_temp) {
+				struct overheat_pause p;
+				p.temperature = temperature;
+				p.resume_below = this->pause_temp - 5.0F;
+				p.sensor = this->name_checksum;
+				if (PublicData::set_value(player_checksum, overheat_pause_checksum, &p)) {
+					this->pause_requested = true;
+				}
+			} else if (this->pause_requested && temperature < this->pause_temp - 5.0F) {
+				this->pause_requested = false;
+			}
+		}
 		if (isinf(temperature) || temperature < min_temp || temperature > max_temp) {
 			if(this->name_checksum == spindle_temperature_checksum )
 	        {
