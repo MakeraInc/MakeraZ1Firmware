@@ -45,6 +45,14 @@ class Switch : public Module {
         void turn_off_switch();
 
         float switch_value;
+
+        // idle timeout (switch.<name>.idle_off_min)
+        void check_idle_off();
+        uint32_t idle_off_s;
+        uint32_t idle_secs;
+        uint32_t idle_tick;
+        float idle_restore_value;
+        bool idle_auto_off;
         float default_on_value;
         float manual_value; //zqq modify 2026.07.21
         float min_pwm;
