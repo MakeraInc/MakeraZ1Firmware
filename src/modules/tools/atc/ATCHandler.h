@@ -108,6 +108,9 @@ private:
 
     void rapid_move(bool mc, float x, float y, float z, float a, float b);
     void beep_complete();
+    void fill_break_check_scripts();
+    void check_tool_break();
+    float tool_break_mm;
     void beep_alarm();
     void beep_tool_change(int tool);
     void print_tool_description(int tool);

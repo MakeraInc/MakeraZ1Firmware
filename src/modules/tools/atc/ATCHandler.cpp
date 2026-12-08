@@ -1556,6 +1556,8 @@ void ATCHandler::on_config_reload(void *argument)
 	this->safe_z_offset_mm = THEKERNEL->config->value(atc_checksum, safe_z_offset_checksum)->by_default(10)->as_number();
 	// warn when a tool measures more than this many mm different from its last measurement (0 = off)
 	this->tool_length_warning_mm = THEKERNEL->config->value(atc_checksum, CHECKSUM("tool_length_warning_mm"))->by_default(0.0F)->as_number();
+	// manual tool change: before changing, re-measure the finished tool and halt if it got shorter by more than this (0 = off)
+	this->tool_break_mm = THEKERNEL->config->value(atc_checksum, CHECKSUM("tool_break_mm"))->by_default(0.0F)->as_number();
 	this->fast_z_rate = THEKERNEL->config->value(atc_checksum, fast_z_rate_checksum)->by_default(500)->as_number();
 	this->slow_z_rate = THEKERNEL->config->value(atc_checksum, slow_z_rate_checksum)->by_default(60)->as_number();
 	this->margin_rate = THEKERNEL->config->value(atc_checksum, margin_rate_checksum)->by_default(1000)->as_number();
@@ -1974,6 +1976,45 @@ void ATCHandler::set_tool_offset()
 
 }
 
+void ATCHandler::fill_break_check_scripts()
+{
+	char buff[100];
+	this->script_queue.push("M497.3");
+	snprintf(buff, sizeof(buff), "G53 G0 Z%.3f", THEROBOT->from_millimeters(this->clearance_z));
+	this->script_queue.push(buff);
+	snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(tool_setter_x), THEROBOT->from_millimeters(tool_setter_y));
+	this->script_queue.push(buff);
+	// fast probe, retract, slow probe: same moves as the tool calibration
+	snprintf(buff, sizeof(buff), "G38.6 Z%.3f F%.3f", toolrack_z, probe_fast_rate);
+	this->script_queue.push(buff);
+	snprintf(buff, sizeof(buff), "G91 G0 Z%.3f", THEROBOT->from_millimeters(probe_retract_mm));
+	this->script_queue.push(buff);
+	snprintf(buff, sizeof(buff), "G38.6 Z%.3f F%.3f", -1 - probe_retract_mm, probe_slow_rate);
+	this->script_queue.push(buff);
+	// compare, halts if the tool got shorter
+	this->script_queue.push("M493.4");
+	snprintf(buff, sizeof(buff), "G53 G0 Z%.3f", THEROBOT->from_millimeters(this->clearance_z));
+	this->script_queue.push(buff);
+}
+
+void ATCHandler::check_tool_break()
+{
+	float px, py, pz;
+	uint8_t ps;
+	std::tie(px, py, pz, ps) = THEROBOT->get_last_probe_position();
+	if (ps != 1) return;	// a failed probe already raised its own alarm
+	// a shorter tool triggers the setter lower, so pz is more negative
+	float shorter = this->cur_tool_mz - pz;
+	if (shorter > this->tool_break_mm) {
+		THEKERNEL->streams->printf("ALARM: T%d is %.2f mm shorter than when it was measured (%.3f -> %.3f). The tool may be broken.\r\n",
+			this->active_tool, shorter, this->cur_tool_mz, pz);
+		THEKERNEL->set_halt_reason(MANUAL);
+		THEKERNEL->call_event(ON_HALT, nullptr);
+	} else {
+		THEKERNEL->streams->printf("T%d OK (%.2f mm difference)\r\n", this->active_tool, shorter);
+	}
+}
+
 void ATCHandler::on_gcode_received(void *argument)
 {
     Gcode *gcode = static_cast<Gcode*>(argument);
@@ -2078,6 +2119,13 @@ void ATCHandler::on_gcode_received(void *argument)
 					THEROBOT->get_axis_position(last_pos, 3);
 					set_inner_playing(true);
 					this->clear_script_queue();
+					// optional broken tool check: measure the tool that just finished
+					// and compare it with its length when it was inserted
+					bool break_check = this->tool_break_mm > 0 && this->active_tool > 0 && this->active_tool < 1000 && this->cur_tool_mz < 0;
+					if (break_check) {
+						gcode->stream->printf("Checking T%d for breakage...\r\n", this->active_tool);
+						this->fill_break_check_scripts();
+					}
 					gcode->stream->printf("Please change the tool to: T%d\r\n", new_tool);
 					this->print_tool_description(new_tool);
 					// just pick up tool
@@ -2244,6 +2292,9 @@ void ATCHandler::on_gcode_received(void *argument)
 			if (gcode->subcode == 0 || gcode->subcode == 1) {
 				// set tooll offset
 				set_tool_offset();
+			} else if (gcode->subcode == 4) {
+				// compare the measured length with the length when the tool was inserted
+				check_tool_break();
 			} else if (gcode->subcode == 2) {
 				// set new tool
 				if (gcode->has_letter('T')) {
