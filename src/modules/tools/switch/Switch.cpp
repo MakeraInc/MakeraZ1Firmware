@@ -26,6 +26,9 @@
 #include "PwmOut.h"
 
 #include "MRI_Hooks.h"
+#include "PlayerPublicAccess.h"
+#include "PublicData.h"
+#include "us_ticker_api.h"
 
 #include <algorithm>
 
@@ -102,6 +105,12 @@ void Switch::on_module_loaded()
 // Get config
 void Switch::on_config_reload(void *argument)
 {
+    // turn the switch off after this many idle minutes and back on at activity (0 = off), meant for the light
+    this->idle_off_s = THEKERNEL->config->value(switch_checksum, this->name_checksum, CHECKSUM("idle_off_min"))->by_default(0)->as_number() * 60;
+    this->idle_secs = 0;
+    this->idle_tick = us_ticker_read();
+    this->idle_auto_off = false;
+    this->idle_restore_value = 0;
     this->subcode = THEKERNEL->config->value(switch_checksum, this->name_checksum, command_subcode_checksum )->by_default(0)->as_number();
     std::string input_on_command = THEKERNEL->config->value(switch_checksum, this->name_checksum, input_on_command_checksum )->by_default("")->as_string();
     std::string input_off_command = THEKERNEL->config->value(switch_checksum, this->name_checksum, input_off_command_checksum )->by_default("")->as_string();
@@ -520,8 +529,48 @@ void Switch::on_set_public_data(void *argument)
     }
 }
 
+// true while the machine is in use: moving, running or paused in a job, or waiting for a tool change
+static bool machine_active()
+{
+    if (!THEKERNEL->conveyor->is_idle()) return true;
+    if (THEKERNEL->is_suspending() || THEKERNEL->is_tool_waiting()) return true;
+    void *returned_data;
+    if (PublicData::get_value(player_checksum, is_playing_checksum, &returned_data)) {
+        if (*static_cast<bool *>(returned_data)) return true;
+    }
+    return false;
+}
+
+void Switch::check_idle_off()
+{
+    uint32_t elapsed_us = us_ticker_read() - this->idle_tick;
+    if (elapsed_us < 1000000) return;	// checked once a second
+    uint32_t secs = elapsed_us / 1000000;
+    this->idle_tick += secs * 1000000;
+
+    // turned on by hand while auto-off: stop tracking it as auto-off
+    if (this->idle_auto_off && this->switch_state) this->idle_auto_off = false;
+
+    if (machine_active()) {
+        this->idle_secs = 0;
+        if (this->idle_auto_off) {
+            this->idle_auto_off = false;
+            this->turn_on_switch(this->idle_restore_value);
+        }
+        return;
+    }
+    if (this->idle_secs < 0xFFFF0000) this->idle_secs += secs;
+    if (this->switch_state && this->idle_secs >= this->idle_off_s) {
+        this->idle_restore_value = this->switch_value > 0 ? this->switch_value : -1;
+        this->turn_off_switch();
+        this->idle_auto_off = true;
+    }
+}
+
 void Switch::on_main_loop(void *argument)
 {
+    if (this->idle_off_s > 0) this->check_idle_off();
+
     if(this->switch_changed) {
         if(this->switch_state) {
             if(!this->output_on_command.empty()) this->send_gcode( this->output_on_command, &(StreamOutput::NullStream) );
