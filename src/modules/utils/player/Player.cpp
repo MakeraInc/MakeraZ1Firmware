@@ -29,6 +29,7 @@
 #include "PublicData.h"
 #include "PlayerPublicAccess.h"
 #include "TemperatureControlPublicAccess.h"
+#include "SpindlePublicAccess.h"
 #include "TemperatureControlPool.h"
 #include "StepTicker.h"
 #include "Block.h"
@@ -79,6 +80,9 @@ Player::Player()
     this->playing_file = false;
     this->current_file_handler = nullptr;
     this->booted = false;
+    this->overheat_request = false;
+    this->overheat_paused = false;
+    this->overheat_rpm = 0;
     this->elapsed_secs = 0;
     this->reply_stream = nullptr;
     this->inner_playing = false;
@@ -129,6 +133,7 @@ void Player::on_halt(void* argument)
 		THEKERNEL->set_suspending(false);
 		THEROBOT->pop_state();
 		THEKERNEL->streams->printf("Suspend cleared\n");
+		this->overheat_paused = false;
 	}
 }
 
@@ -548,6 +553,7 @@ void Player::abort_command( string parameters, StreamOutput *stream )
     current_file_handler = NULL;
 
     THEKERNEL->set_suspending(false);
+    this->overheat_paused = false;
     THEKERNEL->set_waiting(true);
 
     // wait for queue to empty
@@ -660,6 +666,11 @@ void Player::on_main_loop(void *argument)
 	unsigned short int datalen;
 	static uint32_t starttime = 0;
 	static unsigned long lastReqline = 100000;
+
+	if (this->overheat_request) {
+		this->overheat_request = false;
+		this->overheat_pause_job();
+	}
 	
     if( !this->booted ) {
         this->booted = true;
@@ -956,6 +967,16 @@ void Player::on_set_public_data(void *argument)
     if(pdr->second_element_is(abort_play_checksum)) {
         abort_command("", &(StreamOutput::NullStream));
         pdr->set_taken();
+    } else if (pdr->second_element_is(overheat_pause_checksum)) {
+        // only while a job is running; paused in on_main_loop, where waiting is allowed
+        if (this->playing_file && !THEKERNEL->is_suspending() && !this->overheat_paused) {
+            struct overheat_pause *p = static_cast<struct overheat_pause *>(pdr->get_data_ptr());
+            this->overheat_request = true;
+            this->overheat_temp = p->temperature;
+            this->overheat_resume_below = p->resume_below;
+            this->overheat_sensor = p->sensor;
+            pdr->set_taken();
+        }
     } else if (pdr->second_element_is(inner_playing_checksum)) {
     	bool b = *static_cast<bool *>(pdr->get_data_ptr());
     	this->inner_playing = b;
@@ -1052,11 +1073,63 @@ resume the suspended print
 3. restore the position it was at and E and any other saved state
 4. resume sd print or send resume upstream
 */
+void Player::overheat_pause_job()
+{
+    if (!this->playing_file || THEKERNEL->is_suspending() || THEKERNEL->is_halted()) return;
+
+    // remember the spindle speed to restart it on resume
+    struct spindle_status ss;
+    this->overheat_rpm = 0;
+    if (PublicData::get_value(pwm_spindle_control_checksum, get_spindle_status_checksum, &ss) && ss.state) {
+        this->overheat_rpm = ss.target_rpm;
+    }
+
+    THEKERNEL->streams->printf("WARNING: %s temperature %1.1f C, pausing the job. Resume is possible below %1.1f C.\n",
+        this->overheat_sensor == spindle_temperature_checksum ? "Spindle" : "Power cabinet", this->overheat_temp, this->overheat_resume_below);
+    this->suspend_command("", &(StreamOutput::NullStream));
+    if (!THEKERNEL->is_suspending()) return;
+    this->overheat_paused = true;
+
+    // stop the spindle and lift Z to the clearance height
+    float clearance_z = THEKERNEL->config->value(CHECKSUM("coordinate"), CHECKSUM("clearance_z"))->by_default(-1.0F)->as_number();
+    char buf[64];
+    struct SerialMessage message;
+    message.stream = &(StreamOutput::NullStream);
+    message.line = 0;
+    message.message = "M5";
+    THEKERNEL->call_event(ON_CONSOLE_LINE_RECEIVED, &message);
+    snprintf(buf, sizeof(buf), "G53 G0 Z%.3f", THEROBOT->from_millimeters(clearance_z));
+    message.message = buf;
+    THEKERNEL->call_event(ON_CONSOLE_LINE_RECEIVED, &message);
+}
+
 void Player::resume_command(string parameters, StreamOutput *stream )
 {
     if(!THEKERNEL->is_suspending()) {
         stream->printf("Not suspended\n");
         return;
+    }
+
+    if (this->overheat_paused) {
+        // do not resume while still hot
+        struct pad_temperature temp;
+        uint16_t which = this->overheat_sensor == spindle_temperature_checksum ? spindle_temperature_checksum : power_temperature_checksum;
+        if (PublicData::get_value(temperature_control_checksum, current_temperature_checksum, which, &temp)
+            && temp.current_temperature >= this->overheat_resume_below) {
+            THEKERNEL->streams->printf("Can not resume yet: temperature %1.1f C, wait until it is below %1.1f C\n", temp.current_temperature, this->overheat_resume_below);
+            return;
+        }
+        this->overheat_paused = false;
+        // restart the spindle before moving back down
+        if (this->overheat_rpm > 0) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "M3 S%d", (int)this->overheat_rpm);
+            struct SerialMessage message;
+            message.message = buf;
+            message.stream = &(StreamOutput::NullStream);
+            message.line = 0;
+            THEKERNEL->call_event(ON_CONSOLE_LINE_RECEIVED, &message);
+        }
     }
 
     stream->printf("Resuming playing...\n");
