@@ -189,7 +189,8 @@ void Player::plr_start(const string &name)
         THEKERNEL->eeprom_write_page(PLR_NAME_PAGE + i, buf + i * 32, 32);
         wait(0.01);	// EEPROM write cycle
     }
-    this->plr_write_line(1);
+    // when resuming, keep the resume line until a later line is executed
+    this->plr_write_line(this->scan_until > 1 ? this->scan_until : 1);
     this->plr_active = true;
 }
 
