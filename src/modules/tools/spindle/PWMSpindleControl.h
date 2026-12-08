@@ -62,6 +62,13 @@ class PWMSpindleControl: public SpindleControl {
         int  stall_alarm_rpm;
         uint32_t stall_timer;
         float acc_ratio;
+
+        // warm-up after a long idle time
+        void dwell_s(int seconds);
+        int warmup_idle_s;
+        int warmup_s;
+        uint32_t idle_secs;
+        uint32_t idle_tick;
         Pin alarm_pin;
 
         // These fields are updated by the interrupt
