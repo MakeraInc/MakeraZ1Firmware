@@ -191,8 +191,11 @@ void Player::queue_resume_restore()
     this->buffered_queue.push(this->rs.metric ? "G21" : "G20");
     snprintf(buff, sizeof(buff), "G%d G90", this->rs.wcs);
     this->buffered_queue.push(buff);
-    // lift to clearance before moving over the part
-    this->buffered_queue.push("G53 G0 Z-3");
+    // lift to the configured clearance Z before moving over the part
+    // (same setting and Z1 default as ATCHandler; -1 is just below the Z limit switch)
+    float clearance_z = THEKERNEL->config->value(CHECKSUM("coordinate"), CHECKSUM("clearance_z"))->by_default(-1.0F)->as_number();
+    snprintf(buff, sizeof(buff), "G53 G0 Z%1.3f", clearance_z);
+    this->buffered_queue.push(buff);
     if (this->rs.spindle != 5 && this->rs.s > 0) {
         snprintf(buff, sizeof(buff), "M%d S%1.0f", this->rs.spindle, this->rs.s);
         this->buffered_queue.push(buff);
