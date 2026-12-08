@@ -85,6 +85,8 @@
 #define toolrack_z_checksum			CHECKSUM("toolrack_z")
 #define clearance_x_checksum		CHECKSUM("clearance_x")
 #define clearance_y_checksum		CHECKSUM("clearance_y")
+#define manual_change_x_checksum	CHECKSUM("manual_change_x")
+#define manual_change_y_checksum	CHECKSUM("manual_change_y")
 #define clearance_z_checksum		CHECKSUM("clearance_z")
 
 ATCHandler::ATCHandler()
@@ -131,7 +133,7 @@ void ATCHandler::fill_change_scripts(int new_tool, bool clear_z) {
 	this->script_queue.push(buff);
 
     // move x and y to active tool position
-	snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(anchor1_x + toolrack_offset_x + 132), THEROBOT->from_millimeters(anchor1_y + toolrack_offset_y));
+	snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(manual_change_x), THEROBOT->from_millimeters(manual_change_y));
 	this->script_queue.push(buff);
 
 	this->script_queue.push("M497.2");
@@ -1589,6 +1591,10 @@ void ATCHandler::on_config_reload(void *argument)
 		this->toolrack_offset_y = THEKERNEL->config->value(coordinate_checksum, toolrack_offset_y_checksum)->by_default(196  )->as_number();
 	}
 	
+	// manual tool change position (machine coordinates), defaults to the previous fixed position
+	this->manual_change_x = THEKERNEL->config->value(coordinate_checksum, manual_change_x_checksum)->by_default(this->anchor1_x + this->toolrack_offset_x + 132)->as_number();
+	this->manual_change_y = THEKERNEL->config->value(coordinate_checksum, manual_change_y_checksum)->by_default(this->anchor1_y + this->toolrack_offset_y)->as_number();
+
 	atc_tools.clear();
 	if(THEKERNEL->factory_set->FuncSetting & (1<<3))	//for CE1 expand
 	{
