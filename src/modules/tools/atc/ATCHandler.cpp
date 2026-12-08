@@ -1590,8 +1590,8 @@ void ATCHandler::on_config_reload(void *argument)
 	}
 	
 	// optional park position after a job finishes (machine coordinates)
-	this->park_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("park_x"))->by_default(NAN)->as_number();
-	this->park_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("park_y"))->by_default(NAN)->as_number();
+	this->park_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_x"))->by_default(NAN)->as_number();
+	this->park_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_y"))->by_default(NAN)->as_number();
 
 	atc_tools.clear();
 	if(THEKERNEL->factory_set->FuncSetting & (1<<3))	//for CE1 expand
