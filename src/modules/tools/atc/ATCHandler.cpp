@@ -257,13 +257,9 @@ void ATCHandler::fill_cali_scripts(bool is_probe, bool clear_z) {
 	}
 	else	//Manual Tool Change
 	{
-		if(CARVERA_AIR == THEKERNEL->factory_set->MachineModel)
+		if((CARVERA_AIR == THEKERNEL->factory_set->MachineModel) || (MAKERA_Z1 == THEKERNEL->factory_set->MachineModel) || (MAKERA_Z1Pro == THEKERNEL->factory_set->MachineModel))
 		{
-			snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(anchor1_x + 280), THEROBOT->from_millimeters(anchor1_y + 196));
-		}
-		else if((MAKERA_Z1 == THEKERNEL->factory_set->MachineModel) || (MAKERA_Z1Pro == THEKERNEL->factory_set->MachineModel))
-		{
-			snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(anchor1_x + 181), THEROBOT->from_millimeters(anchor1_y + 181));
+			snprintf(buff, sizeof(buff), "G53 G0 X%.3f Y%.3f", THEROBOT->from_millimeters(tool_setter_x), THEROBOT->from_millimeters(tool_setter_y));
 		}
 	}
 	this->script_queue.push(buff);
@@ -1589,6 +1585,13 @@ void ATCHandler::on_config_reload(void *argument)
 		this->toolrack_offset_y = THEKERNEL->config->value(coordinate_checksum, toolrack_offset_y_checksum)->by_default(196  )->as_number();
 	}
 	
+	// tool setter position for manual tool change machines (machine coordinates).
+	// Defaults keep the fixed offsets from anchor 1 used before.
+	float setter_dx = (CARVERA_AIR == THEKERNEL->factory_set->MachineModel) ? 280 : 181;
+	float setter_dy = (CARVERA_AIR == THEKERNEL->factory_set->MachineModel) ? 196 : 181;
+	this->tool_setter_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("tool_setter_x"))->by_default(this->anchor1_x + setter_dx)->as_number();
+	this->tool_setter_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("tool_setter_y"))->by_default(this->anchor1_y + setter_dy)->as_number();
+
 	atc_tools.clear();
 	if(THEKERNEL->factory_set->FuncSetting & (1<<3))	//for CE1 expand
 	{
