@@ -1597,9 +1597,13 @@ void ATCHandler::on_config_reload(void *argument)
 	this->manual_change_x = THEKERNEL->config->value(coordinate_checksum, manual_change_x_checksum)->by_default((travel_x_min + -1.0F) / 2.0F)->as_number();
 	this->manual_change_y = THEKERNEL->config->value(coordinate_checksum, manual_change_y_checksum)->by_default(this->anchor1_y + this->toolrack_offset_y)->as_number();
 
-	// optional park position after a job finishes (machine coordinates)
-	this->park_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_x"))->by_default(NAN)->as_number();
-	this->park_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_y"))->by_default(NAN)->as_number();
+	// park position after a job finishes (machine coordinates): back, X -101 by default; job_park_enable false turns it off
+	this->park_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_x"))->by_default(-101.0F)->as_number();
+	this->park_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_y"))->by_default(-1.0F)->as_number();
+	if (!THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_enable"))->by_default(true)->as_bool()) {
+		this->park_x = NAN;
+		this->park_y = NAN;
+	}
 
 	// tool setter position for manual tool change machines (machine coordinates).
 	// Defaults keep the fixed offsets from anchor 1 used before.
