@@ -273,9 +273,9 @@ void Switch::on_config_reload(void *argument)
             float p= THEKERNEL->config->value(switch_checksum, this->name_checksum, pwm_period_ms_checksum )->by_default(20)->as_number(); // ms fractions are not allowed
             this->swpwm_pin->period_ms(p);
 
-            // default is 0% duty cycle
+            // default is 0% duty cycle; turning it on without a level (M821, startup_state true) gives full brightness
             this->switch_value = THEKERNEL->config->value(switch_checksum, this->name_checksum, startup_value_checksum )->by_default(0)->as_number();
-            this->default_on_value = THEKERNEL->config->value(switch_checksum, this->name_checksum, default_on_value_checksum )->by_default(50)->as_number();
+            this->default_on_value = THEKERNEL->config->value(switch_checksum, this->name_checksum, default_on_value_checksum )->by_default(100)->as_number();
             if(this->switch_state) {
                 this->swpwm_pin->write(this->default_on_value / 100.0F);
                 this->switch_value = this->default_on_value;
