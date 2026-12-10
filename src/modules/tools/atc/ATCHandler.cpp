@@ -1589,9 +1589,13 @@ void ATCHandler::on_config_reload(void *argument)
 		this->toolrack_offset_y = THEKERNEL->config->value(coordinate_checksum, toolrack_offset_y_checksum)->by_default(196  )->as_number();
 	}
 	
-	// optional park position after a job finishes (machine coordinates)
-	this->park_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_x"))->by_default(NAN)->as_number();
-	this->park_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_y"))->by_default(NAN)->as_number();
+	// park position after a job finishes (machine coordinates): back, X -101 by default; job_park_enable false turns it off
+	this->park_x = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_x"))->by_default(-101.0F)->as_number();
+	this->park_y = THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_y"))->by_default(-1.0F)->as_number();
+	if (!THEKERNEL->config->value(coordinate_checksum, CHECKSUM("job_park_enable"))->by_default(true)->as_bool()) {
+		this->park_x = NAN;
+		this->park_y = NAN;
+	}
 
 	atc_tools.clear();
 	if(THEKERNEL->factory_set->FuncSetting & (1<<3))	//for CE1 expand
